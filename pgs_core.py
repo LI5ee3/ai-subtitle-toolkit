@@ -1813,15 +1813,28 @@ def remap_entry_to_spec_black(y: int, cr: int, cb: int, a: int, y_max: int = 222
     return (ny, ncr, 128, na)
 
 
-def remap_pal_to_spec(pal: Dict[int, Tuple[int, int, int, int]], mode: str = "spec_black") -> Dict[int, Tuple[int, int, int, int]]:
+def remap_pal_to_spec(
+    pal: Dict[int, Tuple[int, int, int, int]],
+    mode: str = "spec_black",
+    used_ids: Optional[Sequence[int]] = None,
+) -> Dict[int, Tuple[int, int, int, int]]:
     """Remap dialogue palette entries to #E8E4E4 + pure black.
     mode='spec_black'  : unifies white, TV.601 darkened neutral, AND colored protagonist outlines.
     mode='neutral_only': lifts/calibrates neutral ramp only (leaves chromatic entries unchanged).
     mode='none'        : returns palette copy unchanged.
+    When `used_ids` is given, `y_max` is estimated solely from those referenced palette indices so
+    stale unused FX entries lingering in an epoch palette cannot double-darken bottom dialogues.
     """
     if mode == "none":
         return dict(pal)
-    neutral_ys = [y for _, (y, cr, cb, a) in pal.items() if a >= 200 and abs(cr - 128) <= 8 and abs(cb - 128) <= 8]
+    used_set = set(used_ids) if used_ids is not None else None
+    neutral_ys = [
+        y for eid, (y, cr, cb, a) in pal.items()
+        if (used_set is None or eid in used_set)
+        and a >= 200 and abs(cr - 128) <= 8 and abs(cb - 128) <= 8
+    ]
+    if not neutral_ys and used_set is not None:
+        neutral_ys = [y for _, (y, cr, cb, a) in pal.items() if a >= 200 and abs(cr - 128) <= 8 and abs(cb - 128) <= 8]
     y_max = max(neutral_ys) if neutral_ys else 222
     if y_max < 170:
         y_max = 199 if mode == "neutral_only" else 222
@@ -1963,8 +1976,12 @@ def batch_render_spec_lines(
 def quantize_spec_rgba(
     crop: np.ndarray,
     slot_pool: Optional[Tuple[int, List[int]]] = None,
+    readonly_pal: Optional[Dict[int, Tuple[int, int, int, int]]] = None,
 ) -> Tuple[Dict[int, Tuple[int, int, int, int]], bytes]:
-    """Quantize spec-rendered RGBA crop into crisp 128-entry warm-gray/black PGS palette + RLE."""
+    """Quantize spec-rendered RGBA crop into crisp 128-entry warm-gray/black PGS palette + RLE.
+    When `slot_pool` has very few free slots (< 8) on dense mixed frames, allocates key black/white
+    anchors first and supplements with read-only matching entries from `readonly_pal` instead of failing.
+    """
     h, w, _ = crop.shape
     alpha = crop[:, :, 3].astype(np.float32)
     lum = 0.2126 * crop[:, :, 0] + 0.7152 * crop[:, :, 1] + 0.0722 * crop[:, :, 2]
@@ -1979,7 +1996,53 @@ def quantize_spec_rgba(
         trans_id, avail = slot_pool
         k_tot = min(len(avail), 96)
         if k_tot < 8:
-            raise RuntimeError(f"Too few free palette slots ({k_tot}) for mixed-frame isolation")
+            # Starved mixed frame: allocate free slots to white fill / black outline anchors first,
+            # then map pixels against (allocated new entries + read-only non-bottom palette entries).
+            pal_new: Dict[int, Tuple[int, int, int, int]] = {}
+            if readonly_pal is None or trans_id not in readonly_pal:
+                pal_new[trans_id] = (16, 128, 128, 0)
+            anchors = [
+                (TARGET_Y, TARGET_CR, TARGET_CB, 255),
+                (16, 128, 128, 255),
+                (int(round(16 + 0.55 * (TARGET_Y - 16))), 129, 128, 255),
+                (16, 128, 128, 140),
+                (int(round(16 + 0.80 * (TARGET_Y - 16))), TARGET_CR, 128, 255),
+                (int(round(16 + 0.30 * (TARGET_Y - 16))), 128, 128, 255),
+                (16, 128, 128, 70),
+            ]
+            for eid, val in zip(avail, anchors):
+                pal_new[eid] = val
+            combined: Dict[int, Tuple[int, int, int, int]] = dict(readonly_pal or {})
+            combined.update(pal_new)
+            opaque_pool = [(k, v) for k, v in combined.items() if v[3] > 0]
+            if not opaque_pool:
+                raise RuntimeError(f"No usable palette slots ({k_tot}) for mixed-frame isolation")
+            p_ids = np.array([k for k, _ in opaque_pool], dtype=np.uint8)
+            p_y = np.array([v[0] for _, v in opaque_pool], dtype=np.float32)
+            p_cr = np.array([v[1] for _, v in opaque_pool], dtype=np.float32)
+            p_cb = np.array([v[2] for _, v in opaque_pool], dtype=np.float32)
+            p_a = np.array([v[3] for _, v in opaque_pool], dtype=np.float32)
+
+            grid = np.full((h, w), trans_id, dtype=np.uint8)
+            mask_vis = alpha >= 2.0
+            if bool(np.any(mask_vis)):
+                t_lit = np.clip((lum[mask_vis] / target_lum) * (alpha[mask_vis] / 255.0), 0.0, 1.0)
+                is_lit = lum[mask_vis] > 10.0
+                ty = np.where(is_lit, 16.0 + t_lit * (TARGET_Y - 16.0), 16.0)
+                tcr = np.where(is_lit, 128.0 + t_lit * (TARGET_CR - 128.0), 128.0)
+                ta = np.where(is_lit, 255.0, alpha[mask_vis])
+                # Vectorized nearest match in chunks to bound peak memory
+                vis_out = np.empty(ty.shape[0], dtype=np.uint8)
+                for c0 in range(0, ty.shape[0], 4096):
+                    c1 = c0 + 4096
+                    dy = ty[c0:c1, None] - p_y[None, :]
+                    dcr = tcr[c0:c1, None] - p_cr[None, :]
+                    dcb = 128.0 - p_cb[None, :]
+                    da = ta[c0:c1, None] - p_a[None, :]
+                    dist = dy * dy + da * da + 4.0 * (dcr * dcr + dcb * dcb)
+                    vis_out[c0:c1] = p_ids[np.argmin(dist, axis=1)]
+                grid[mask_vis] = vis_out
+            return pal_new, encode_rle_grid(grid)
         n_a = max(4, k_tot // 2)
         n_l = k_tot - n_a
         a_ids = avail[:n_a]
@@ -2231,7 +2294,7 @@ def isolate_mixed_palette_and_patch_bottom(
 
     if edited_rgba is not None:
         x1, y1, w, h, crop = edited_rgba
-        dlg_pal, dlg_rle = quantize_spec_rgba(crop, slot_pool=(trans_id, free_slots))
+        dlg_pal, dlg_rle = quantize_spec_rgba(crop, slot_pool=(trans_id, free_slots), readonly_pal=new_pal)
         new_pal.update(dlg_pal)
         new_bot = [({"id": 0, "wid": 1, "flag": 0, "x": x1, "y": y1, "crop": None}, {"id": 0, "w": w, "h": h, "rle": dlg_rle})]
         objs = list(nonbot_objs) + new_bot
@@ -2239,36 +2302,64 @@ def isolate_mixed_palette_and_patch_bottom(
         return new_pal, objs, flags
 
     bot_grids = []
-    bot_used = set()
+    bot_counts: Dict[int, int] = {}
     for c, od in bot_objs:
         g = decode_rle_grid(od["rle"], od["w"], od["h"])
         bot_grids.append((c, od, g))
-        bot_used.update(np.unique(g).tolist())
+        vals, cnts = np.unique(g, return_counts=True)
+        for v, cnt in zip(vals.tolist(), cnts.tolist()):
+            bot_counts[int(v)] = bot_counts.get(int(v), 0) + int(cnt)
+    bot_used = set(bot_counts.keys())
     bot_only_pal = {eid: orig_pal[eid] for eid in bot_used if eid in orig_pal}
     remapped_full = remap_pal_to_spec(bot_only_pal, mode=recolor_mode)
 
+    # Prioritize dominant bottom dialogue entries (text fill & opaque outline) by pixel count descending
+    # so dense mixed frames never exhaust free slots on rare low-alpha edge indices.
+    def _bot_priority(eid: int) -> Tuple[int, int, int]:
+        tv = remapped_full.get(eid, (16, 128, 128, 0))
+        return (-bot_counts.get(eid, 0), -tv[3], -tv[0])
+
     remap_idx: Dict[int, int] = {}
     val_to_eid: Dict[Tuple[int, int, int, int], int] = {}
-    for eid in sorted(bot_used):
+    for eid in sorted(bot_used, key=_bot_priority):
         target_val = remapped_full.get(eid, (16, 128, 128, 0))
         if target_val[3] == 0:
             remap_idx[eid] = trans_id
             continue
-        if eid not in new_pal:
+        if target_val in val_to_eid:
+            remap_idx[eid] = val_to_eid[target_val]
+            continue
+        # Reuse a perceptually identical read-only entry already in `new_pal` before consuming free slots
+        near_ro = None
+        for k_ex, v_ex in new_pal.items():
+            if v_ex[3] > 0 and (
+                abs(v_ex[0] - target_val[0]) <= 2
+                and abs(v_ex[1] - target_val[1]) <= 2
+                and abs(v_ex[2] - target_val[2]) <= 2
+                and abs(v_ex[3] - target_val[3]) <= 3
+            ):
+                near_ro = k_ex
+                break
+        if near_ro is not None:
+            remap_idx[eid] = near_ro
+            val_to_eid[target_val] = near_ro
+        elif eid not in new_pal:
             new_pal[eid] = target_val
             val_to_eid[target_val] = eid
             remap_idx[eid] = eid
             if eid in free_slots:
                 free_slots.remove(eid)
-        elif target_val in val_to_eid:
-            remap_idx[eid] = val_to_eid[target_val]
         elif free_slots:
             nid = free_slots.pop(0)
             new_pal[nid] = target_val
             val_to_eid[target_val] = nid
             remap_idx[eid] = nid
         else:
-            pool = list(val_to_eid.items()) if val_to_eid else [(v, k) for k, v in new_pal.items()]
+            # Search ALL visible entries in `new_pal` (including read-only non-bottom whites/blacks),
+            # never restricting solely to `val_to_eid`.
+            pool = [(v, k) for k, v in new_pal.items() if v[3] > 0]
+            if not pool:
+                pool = [(v, k) for k, v in new_pal.items()]
             _, best_id = min(
                 pool,
                 key=lambda kv: (kv[0][0] - target_val[0]) ** 2

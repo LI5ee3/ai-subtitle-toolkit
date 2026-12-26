@@ -306,6 +306,24 @@ def _ocr_auto_anchors_for_sup(
                 f"RapidOCR exact normalized match (conf={conf:.2f}): {txt_raw[:140]}",
             ))
 
+        # Reject isolated single-line false matches (e.g., repeated song lyric matching another chorus):
+        # a genuine piecewise cut shifts a persistent run of anchors, never a single line flanked by
+        # mutually-consistent neighbors on both sides.
+        if len(anchors_obj) >= 5:
+            deltas = [float(a.target - a.source) for a in anchors_obj]
+            kept_anchors: List[Anchor] = []
+            for i, a in enumerate(anchors_obj):
+                if 0 < i < len(anchors_obj) - 1:
+                    d_prev, d_cur, d_next = deltas[i - 1], deltas[i], deltas[i + 1]
+                    if abs(d_prev - d_next) <= 2.5 and min(abs(d_cur - d_prev), abs(d_cur - d_next)) >= 10.0:
+                        continue
+                kept_anchors.append(a)
+            if len(kept_anchors) != len(anchors_obj):
+                anchors_obj = [
+                    Anchor(str(idx + 1), a.source, a.target, a.source_id, a.reference_id, a.evidence)
+                    for idx, a in enumerate(kept_anchors)
+                ]
+
         dur_est = max(e.end or e.start for e in ref_doc.events)
         last_ref = max(e.start for e in ref_doc.events)
         cov = anchor_coverage(anchors_obj, dur_est, last_ref)

@@ -39,6 +39,7 @@ from pgs_core import (
     build_pds,
     build_retime_timeline,
     check_win_path_length,
+    decode_rle_grid,
     emit_agent_json,
     emit_clear_ds,
     emit_epoch_start_ds,
@@ -939,7 +940,10 @@ def run_build(
 
         # CASE 3: Unmodified pure bottom dialogue -> lossless PDS remap!
         if has_bot and not has_nonbot:
-            rem_pal = remap_pal_to_spec(info["pal"], mode=recolor_mode)
+            bot_used_eids = set()
+            for _, od in info["bot_objs"]:
+                bot_used_eids.update(np.unique(decode_rle_grid(od["rle"], od["w"], od["h"])).tolist())
+            rem_pal = remap_pal_to_spec(info["pal"], mode=recolor_mode, used_ids=bot_used_eids)
             if not has_strip and not force_epoch_start and len(info["pds_segs"]) > 0:
                 for seg in info["ds"]:
                     if seg["type"] == 0x16:
