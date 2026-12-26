@@ -57,7 +57,7 @@ python -B "<S>/sub_pipeline.py" prepare --video "<VIDEO>" --sub "<IN_SUB>" --scr
 - If `color_range == "HDR_PQ_LIKELY"`: STOP and report PQ nit warning before picking `--recolor-mode`.
 
 ### Turn 2 — Lightweight Translation Review (2–3 Self-Contained TSVs)
-- **`review` mode**: spawn **1 `flash` subagent per TSV** (`audit.tsv_batches`; typically 2–3/film, 1/episode). Each subagent reads **ONLY its `.tsv` file** (all metadata, batch-filtered `GLOSSARY`, `SPLITS`, and output path live in `#` header comments!), outputs **sparse defects only** (`edits` using bare `row_idx`, `inserts`, `terms: []`), keeps short dual-speaker lines on 1 ZH + 1 EN line (`- A  - B`, avoiding `\n` in both `zh` and `en`), and classifies audio tier:
+- **`review` mode**: spawn **1 `flash` subagent per TSV** (`audit.tsv_batches`; typically 2–3/film, 1/episode). Each subagent reads **ONLY its `.tsv` file** (all metadata, batch-filtered `GLOSSARY`, `SPLITS`, `SUP_OCR` noise rules, and output path live in `#` header comments!), outputs **sparse defects only** (`edits` using bare `row_idx`, `inserts`, `terms: []`), ignores obvious Path A RapidOCR artifacts (`一` for `-`, `·` for `……`, minor 1–2 char EN slips, blank `LOW_OCR` ZH verified by `proof-sheet`), keeps short dual-speaker lines on 1 ZH + 1 EN line (`- A  - B`, avoiding `\n` in both `zh` and `en`), and classifies audio tier:
   - **Tier 1 (0 audio)**: `typo | term | hk_tw_term | diacritic | punctuation | polish | wording | grammar`
   - **Tier 2 (audio required)**: `mistranslation | missing | disputed | semantic_conflict` + all `inserts` + all `FORCED` rows
 - **`spot` mode**: inspect the single `B01_spot.tsv` directly in main context (0 subagents) and write `batches_out/B01_output.json`.

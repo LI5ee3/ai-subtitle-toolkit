@@ -1,7 +1,7 @@
-import codecs,hashlib
+import codecs,csv,hashlib,json
 from dataclasses import dataclass
 from pathlib import Path
-from .timeline import SyncError
+from .timeline import SyncError,decimal
 
 @dataclass(frozen=True)
 class Edit:
@@ -41,3 +41,14 @@ def untouched_equal(old,new,old_edits,new_edits):
         for e in sorted(ee,key=lambda e:e.start):parts.append(s[pos:e.start]);pos=e.end
         return ''.join(parts)+s[pos:]
     return remove(old,old_edits)==remove(new,new_edits)
+
+def json_write(path,value):
+    Path(path).write_text(json.dumps(value,ensure_ascii=False,indent=2,default=str),encoding='utf-8')
+
+def csv_write(path,rows,fields):
+    with Path(path).open('w',encoding='utf-8-sig',newline='') as f:
+        w=csv.DictWriter(f,fieldnames=fields,extrasaction='ignore');w.writeheader();w.writerows(rows)
+
+def anchors_write(path,anchors,inliers=()):
+    rows=[dict(id=q.id,type=q.kind,source_event_id=q.source_id,reference_event_id=q.reference_id,source_seconds=str(q.source),target_seconds=str(q.target),source_ms=decimal(q.source*1000,6),target_ms=decimal(q.target*1000,6),delta_ms=decimal((q.source-q.target)*1000,6),verified=str(q.verified).lower(),confidence=q.confidence,evidence=q.evidence,inlier=q.id in inliers) for q in anchors]
+    csv_write(path,rows,['id','type','source_event_id','reference_event_id','source_seconds','target_seconds','source_ms','target_ms','delta_ms','verified','confidence','evidence','inlier'])

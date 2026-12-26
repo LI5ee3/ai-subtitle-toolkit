@@ -1,4 +1,3 @@
-import json,shutil
 from pathlib import Path
 from fractions import Fraction
 from .timeline import SyncError,nearest

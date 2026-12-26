@@ -36,10 +36,13 @@ from pgs_core import (
     _ffmpeg_has_libass,
     analyze_pgs_color_range,
     analyze_term_consistency,
+    audio_filter_candidates,
     bottom_pixel_hash,
+    build_review_rules,
     calibrate_dialogue_box,
     classify_nonbot_samples,
     compute_sup_ocr_cache_key,
+    detect_speech_onset,
     emit_agent_json,
     ensure_utf8_console,
     extract_cross_batch_watch_terms,
@@ -62,12 +65,12 @@ from pgs_core import (
     find_super_pkg,
     fmt_tc,
     generate_deterministic_autofixes,
+    group_bottom_dialogues,
     is_placeholder_ref_text,
     is_top_bar_lyric_or_note,
     item_requires_audio,
     load_glossary,
     load_ui_font,
-    matches_dialogue_box,
     normalize_lang_code,
     normalize_term_key,
     obj_bbox,
@@ -77,7 +80,8 @@ from pgs_core import (
     parse_tc_or_sec,
     partition_event_objs,
     prescan_aligned_rows,
-    recommend_media_tracks,
+    probe_media_streams,
+    read_ref_metadata,
     render_objs_rgba,
     select_spot_check_rows,
     write_compact_tsv_batches,
@@ -89,17 +93,9 @@ from PIL import Image, ImageDraw
 VIDEO_EXTS = {".mkv", ".mp4", ".m2ts", ".ts", ".mov"}
 SUB_EXTS = {".sup", ".ass", ".ssa", ".srt"}
 
-LANG_TO_SECONV_OCR = {
-    "eng": "eng", "en": "eng",
-    "chi": "chi_sim", "zho": "chi_sim", "zh": "chi_sim", "chs": "chi_sim",
-    "cht": "chi_tra",
-    "jpn": "jpn", "ja": "jpn",
-    "kor": "kor", "ko": "kor",
-    "fra": "fra", "fre": "fra", "fr": "fra",
-    "deu": "deu", "ger": "deu", "de": "deu",
-    "spa": "spa", "es": "spa",
-    "ita": "ita", "it": "ita",
-    "rus": "rus", "ru": "rus",
+NORM_LANG_TO_SECONV = {
+    "en": "eng", "zh": "chi_sim", "ja": "jpn", "ko": "kor",
+    "fr": "fra", "de": "deu", "es": "spa", "it": "ita", "ru": "rus",
 }
 
 
@@ -157,15 +153,6 @@ def cmd_env(args: argparse.Namespace) -> None:
 
 
 # ------------------ Helpers ------------------
-def _probe_streams(video: Path) -> dict:
-    ffprobe_bin = find_ffprobe()
-    r = subprocess.run(
-        [ffprobe_bin, "-v", "warning", "-print_format", "json", "-show_format", "-show_streams", str(video)],
-        capture_output=True, text=True, encoding="utf-8", errors="replace", check=True,
-    )
-    return {"info": json.loads(r.stdout), "stderr": r.stderr}
-
-
 def _resolve_libpgs_track_id(libpgs_bin: str, video: Path, ffprobe_stream_idx: int, pgs_ordinal_0: int) -> Optional[str]:
     """Map an ffprobe stream index (and 0-based PGS ordinal) to the track ID expected by `libpgs extract -t`."""
     try:
@@ -208,7 +195,7 @@ def extract_pgs_track(
     out_sup.parent.mkdir(parents=True, exist_ok=True)
     has_range = bool(start or end)
 
-    probed = _probe_streams(video)["info"]
+    probed = probe_media_streams(video)["info"]
     pgs_streams = [s for s in probed.get("streams", []) if s.get("codec_name") == "hdmv_pgs_subtitle"]
     pgs_ord = next((i for i, s in enumerate(pgs_streams) if s.get("index") == stream_idx), -1)
 
@@ -276,47 +263,13 @@ def cmd_probe(args: argparse.Namespace) -> None:
 
     report = []
     for vf in files:
-        res = _probe_streams(vf)
-        info = res["info"]
-        v_streams, a_streams, s_streams = [], [], []
-        for s in info.get("streams", []):
-            ct = s.get("codec_type")
-            tags = s.get("tags", {})
-            disp = s.get("disposition", {})
-            if ct == "video":
-                if disp.get("attached_pic"):
-                    continue
-                sd = [d.get("side_data_type") for d in s.get("side_data_list", [])]
-                v_streams.append({
-                    "index": s["index"], "codec": s.get("codec_name"),
-                    "w": s.get("width"), "h": s.get("height"),
-                    "pix_fmt": s.get("pix_fmt"), "r_fps": s.get("r_frame_rate"),
-                    "avg_fps": s.get("avg_frame_rate"),
-                    "color_transfer": s.get("color_transfer", ""),
-                    "color_primaries": s.get("color_primaries", ""),
-                    "side_data": sd,
-                })
-            elif ct == "audio":
-                a_streams.append({
-                    "index": s["index"], "codec": s.get("codec_name"),
-                    "profile": s.get("profile"), "ch": s.get("channels"),
-                    "layout": s.get("channel_layout"), "bitrate": s.get("bit_rate"),
-                    "lang": tags.get("language", ""), "title": tags.get("title", ""),
-                    "default": bool(disp.get("default")), "visual_impaired": bool(disp.get("visual_impaired")),
-                })
-            elif ct == "subtitle":
-                s_streams.append({
-                    "index": s["index"], "codec": s.get("codec_name"),
-                    "lang": tags.get("language", ""), "title": tags.get("title", ""),
-                    "default": bool(disp.get("default")), "forced": bool(disp.get("forced")),
-                    "hearing_impaired": bool(disp.get("hearing_impaired")),
-                })
-        recs = recommend_media_tracks(v_streams, a_streams, s_streams)
+        pr = probe_media_streams(vf)
+        v_streams, a_streams, s_streams, recs = pr["video"], pr["audio"], pr["subtitle"], pr["recommendations"]
         item = {
             "file": vf.name,
             "path": str(vf.resolve()),
-            "duration_sec": round(float(info.get("format", {}).get("duration", 0)), 3),
-            "warnings": [l for l in res["stderr"].splitlines() if l.strip()],
+            "duration_sec": pr["duration_sec"],
+            "warnings": [l for l in pr["stderr"].splitlines() if l.strip()],
             "recommendations": recs,
             "video": v_streams,
             "audio": a_streams,
@@ -449,19 +402,6 @@ def _run_seconv_ocr(
             raise RuntimeError(f"seconv finished but expected output not found: {out_srt}")
 
 
-LANG_TO_IETF = {
-    "eng": "en", "en": "en",
-    "chi": "zh", "zho": "zh", "zh": "zh", "chs": "zh", "cht": "zh",
-    "jpn": "ja", "ja": "ja",
-    "kor": "ko", "ko": "ko",
-    "fra": "fr", "fre": "fr", "fr": "fr",
-    "deu": "de", "ger": "de", "de": "de",
-    "spa": "es", "es": "es",
-    "ita": "it", "it": "it",
-    "rus": "ru", "ru": "ru",
-}
-
-
 def _run_pgsrip_ocr(
     pgsrip_bin: str,
     sup_path: Path,
@@ -471,13 +411,13 @@ def _run_pgsrip_ocr(
 ) -> str:
     """Run pgsrip CLI (`rapidocr` / `tesseract` / `auto`) on a standalone .sup file."""
     out_srt.parent.mkdir(parents=True, exist_ok=True)
-    # Run in an isolated temp subdir so pgsrip's sibling `<stem>.<lang>.srt` output never collides
+    # Isolated temp subdir so pgsrip's sibling `<stem>.<lang>.srt` output never collides
     work_sub = out_srt.parent / f".pgsrip_tmp_{sup_path.stem}"
     if work_sub.exists():
         shutil.rmtree(work_sub, ignore_errors=True)
     work_sub.mkdir(parents=True, exist_ok=True)
     try:
-        ietf = LANG_TO_IETF.get((lang or "").lower(), lang or "en")
+        ietf = normalize_lang_code(lang) or lang or "en"
         # pgsrip parses language from filename suffix like `track.en.sup` when processing standalone .sup
         staged_sup = work_sub / f"ref.{ietf}.sup"
         shutil.copy2(sup_path, staged_sup)
@@ -505,7 +445,7 @@ def cmd_extract_ref(args: argparse.Namespace) -> None:
     if not is_standalone_sup:
         if args.stream is None:
             raise SystemExit("--stream is required when input is a video container (omit only for standalone .sup)")
-        info = _probe_streams(src)["info"]
+        info = probe_media_streams(src)["info"]
         st = next((s for s in info.get("streams", []) if s.get("index") == args.stream), None)
         if st is None:
             raise SystemExit(f"Stream #{args.stream} not found in {src}")
@@ -561,7 +501,7 @@ def cmd_extract_ref(args: argparse.Namespace) -> None:
 
         try:
             if ocr_backend == "seconv":
-                ocr_lang = args.ocr_lang or LANG_TO_SECONV_OCR.get(track_lang, "eng")
+                ocr_lang = args.ocr_lang or ("chi_tra" if track_lang == "cht" else NORM_LANG_TO_SECONV.get(normalize_lang_code(track_lang), "eng"))
                 eng = args.ocr_engine or ("applevision" if sys.platform == "darwin" else "tesseract")
                 if not args.json:
                     print(f"Running Subtitle Edit CLI OCR ({seconv_bin}, engine={eng}, lang={ocr_lang})...")
@@ -697,19 +637,7 @@ def cmd_sheets(args: argparse.Namespace) -> None:
     forced_cues = parse_ref_sub(args.forced_ref) if getattr(args, "forced_ref", None) else []
     sec_ref_cues = parse_ref_sub(args.secondary_ref) if getattr(args, "secondary_ref", None) else []
 
-    ref_origin = "unknown"
-    ref_lang = "und"
-    if args.ref:
-        mp = Path(args.ref).with_name(Path(args.ref).name + ".meta.json")
-        if mp.is_file():
-            try:
-                md = json.loads(mp.read_text(encoding="utf-8-sig"))
-                ref_origin = str(md.get("ref_origin") or "text")
-                ref_lang = str(md.get("lang") or "und")
-            except Exception:
-                ref_origin = "text"
-        else:
-            ref_origin = "text"
+    ref_origin, ref_lang = read_ref_metadata(args.ref)
 
     # 1. Pixel-hash deduplicated bottom-dialogue grouping + non-bottom/ad cluster collection + style stats
     merged = []
@@ -861,30 +789,10 @@ def cmd_sheets(args: argparse.Namespace) -> None:
     source_audio_lang = "und"
     if args.video:
         try:
-            vinfo = _probe_streams(Path(args.video))["info"]
-            v_list, a_list, s_list = [], [], []
-            for s in vinfo.get("streams", []):
-                ct = s.get("codec_type")
-                tags = s.get("tags", {})
-                disp = s.get("disposition", {})
-                if ct == "video" and not disp.get("attached_pic"):
-                    v_list.append(s)
-                elif ct == "audio":
-                    a_list.append({
-                        "index": s["index"], "codec": s.get("codec_name"),
-                        "ch": s.get("channels"), "lang": tags.get("language", ""),
-                        "title": tags.get("title", ""), "default": bool(disp.get("default")),
-                        "visual_impaired": bool(disp.get("visual_impaired")),
-                    })
-                elif ct == "subtitle":
-                    s_list.append({
-                        "index": s["index"], "codec": s.get("codec_name"),
-                        "lang": tags.get("language", ""), "title": tags.get("title", ""),
-                        "forced": bool(disp.get("forced")), "hearing_impaired": bool(disp.get("hearing_impaired")),
-                    })
-            if v_list:
-                video_transfer = v_list[0].get("color_transfer", "")
-            source_audio_lang = recommend_media_tracks(v_list, a_list, s_list)["source_audio_lang"]
+            vpr = probe_media_streams(Path(args.video))
+            if vpr["video"]:
+                video_transfer = vpr["video"][0].get("color_transfer", "")
+            source_audio_lang = vpr["recommendations"]["source_audio_lang"]
         except Exception:
             pass
 
@@ -904,8 +812,7 @@ def cmd_sheets(args: argparse.Namespace) -> None:
     ocr_cache_path = out_dir.parent / "ocr_cache.json"
     ocr_map: Dict[int, dict] = {}
     spot_use_tsv = (eff_mode == "spot") and bool(rapid_pkg) and (not bool(getattr(args, "spot_vision", False)))
-    run_full_ocr = (eff_mode == "review") or (eff_mode == "spot" and bool(getattr(args, "spot_ocr", False)) and bool(rapid_pkg))
-    if run_full_ocr and merged:
+    if eff_mode == "review" and merged:
         ocr_map = ocr_pgs_bottom_dialogues(merged, cache_path=ocr_cache_path, cache_key=ocr_cache_key)
 
     # 2c. Build complete ground-truth audit_index across 100% of aligned rows (independent of PNG rendering)
@@ -1230,22 +1137,7 @@ def cmd_sheets(args: argparse.Namespace) -> None:
     batches_in_dir.mkdir(parents=True, exist_ok=True)
     batches_out_dir.mkdir(parents=True, exist_ok=True)
 
-    extra_review_notes = []
-    if ref_origin == "pgs_ocr":
-        extra_review_notes.append(
-            "WARNING: `ref_text` was produced by PGS OCR and may contain OCR typos (e.g. I/l, rn/m). "
-            "Never overwrite clean SUP English based solely on ref OCR typos; verify via audio if unsure."
-        )
-    if normalize_lang_code(source_audio_lang) == "zh":
-        extra_review_notes.append(
-            f"ORIGINAL AUDIO IS CHINESE (`{source_audio_lang}`): Spoken Chinese is the ground truth, not English localization. "
-            "Only fix typos/punctuation/timing; never back-translate English over faithful spoken Chinese."
-        )
-    if forced_cues:
-        extra_review_notes.append(
-            "Rows marked `forced_overlap: true` / `FORCED` occur during non-primary-language speech. "
-            "Never back-translate localized `ref_text` over faithful native speech; mark any conflict `disputed` for direct audio check."
-        )
+    extra_review_notes = build_review_rules(ref_origin, source_audio_lang, bool(forced_cues))
 
     batches: List[dict] = []
     tsv_paths: List[str] = []
@@ -1448,7 +1340,6 @@ def cmd_sheets(args: argparse.Namespace) -> None:
         "per_page": per_page,
         "batch_size": bsize if eff_mode == "full-vision" else 1,
         "batch_lines": batch_lines_tsv if eff_mode == "review" else None,
-        "recommended_max_batch_size": 5,
         "batches_in_dir": str(batches_in_dir.resolve()),
         "batches_out_dir": str(batches_out_dir.resolve()),
         "protocol": protocol_text,
@@ -1641,27 +1532,8 @@ def cmd_proof_sheet(args: argparse.Namespace) -> None:
         cal_auto = calibrate_dialogue_box(pgs)
         box_cfg = {k: cal_auto[k] for k in DEFAULT_DIALOGUE_BOX.keys() if k in cal_auto}
 
-    # Build deduplicated bottom dialogues indexed by ev_id & timestamp
-    merged_dlgs: List[dict] = []
-    ev_id_to_dlg: Dict[int, dict] = {}
-    for ev in pgs.events:
-        st = ev["start"] / 90000.0
-        en = (ev["end"] if ev["end"] is not None else ev["start"]) / 90000.0
-        bot_objs, _ = partition_event_objs(ev, box_cfg, canvas_h=ch)
-        if not bot_objs:
-            continue
-        ph = bottom_pixel_hash(bot_objs, ev["pal"])
-        if merged_dlgs and merged_dlgs[-1]["pix_hash"] == ph and (st - merged_dlgs[-1]["end"]) <= 0.15:
-            merged_dlgs[-1]["end"] = max(merged_dlgs[-1]["end"], en)
-            ev_id_to_dlg[ev["id"]] = merged_dlgs[-1]
-        else:
-            d = {
-                "dlg_id": len(merged_dlgs) + 1, "first_ev_id": ev["id"],
-                "start": st, "end": en, "pix_hash": ph,
-                "bot_objs": bot_objs, "pal": ev["pal"],
-            }
-            merged_dlgs.append(d)
-            ev_id_to_dlg[ev["id"]] = d
+    merged_dlgs = group_bottom_dialogues(pgs, box_cfg)
+    ev_id_to_dlg: Dict[int, dict] = {eid: d for d in merged_dlgs for eid in d["ev_ids"]}
 
     # Load audit_index.json (if available) to look up OCR text, ref_text & low_ocr_conf rows
     audit_rows: List[dict] = []
@@ -1754,7 +1626,7 @@ def cmd_proof_sheet(args: argparse.Namespace) -> None:
         r for r in audit_rows
         if r.get("low_ocr_conf") and r.get("sup_dlg_id") not in seen_dlgs and r.get("sup_event_id") in ev_id_to_dlg
     ]
-    low_ocr_cands.sort(key=lambda r: float(r.get("ocr_min_conf", 0.0)))
+    low_ocr_cands.sort(key=lambda r: (bool(str(r.get("ocr_zh") or "").strip()), float(r.get("ocr_min_conf", 0.0))))
     for r in low_ocr_cands[: max(0, int(args.max_low_ocr))]:
         dlg = ev_id_to_dlg[int(r["sup_event_id"])]
         seen_dlgs.add(dlg["dlg_id"])
@@ -2359,42 +2231,26 @@ def _resolve_audio_track(
     audio_lang: Optional[str] = None,
 ) -> Tuple[int, dict]:
     """Resolve 0-based audio track ordinal for `-map 0:a:<idx>` across multi-audio/dubbed containers."""
-    info = {}
     a_streams = []
+    rec = None
     try:
-        info = _probe_streams(video)["info"]
-        for s in info.get("streams", []):
-            if s.get("codec_type") == "audio":
-                tags = s.get("tags", {})
-                disp = s.get("disposition", {})
-                a_streams.append({
-                    "index": s["index"],
-                    "codec": s.get("codec_name", ""),
-                    "ch": int(s.get("channels") or 2),
-                    "layout": str(s.get("channel_layout") or "").lower(),
-                    "lang": tags.get("language", ""),
-                    "title": tags.get("title", ""),
-                    "default": bool(disp.get("default")),
-                    "visual_impaired": bool(disp.get("visual_impaired")),
-                })
+        pr = probe_media_streams(video)
+        a_streams = pr["audio"]
+        rec = pr["recommendations"]
     except Exception:
         pass
 
     if audio_lang:
         want = audio_lang.strip().lower()
         want_norm = normalize_lang_code(want)
-        # Prefer exact match first, then normalized ISO 639-2B/2T/1 match
         for pass_exact in (True, False):
             for ord_i, a in enumerate(a_streams):
                 if a.get("visual_impaired"):
                     continue
                 al = str(a.get("lang") or "").lower()
-                if pass_exact:
-                    if al == want:
-                        return ord_i, {"audio_index": ord_i, **a, "selection_reason": f"matched_lang:{want}"}
-                else:
-                    if want_norm and normalize_lang_code(al) == want_norm:
-                        return ord_i, {"audio_index": ord_i, **a, "selection_reason": f"matched_lang_alias:{want}->{al}"}
+                if (pass_exact and al == want) or (not pass_exact and want_norm and normalize_lang_code(al) == want_norm):
+                    tag = f"matched_lang:{want}" if pass_exact else f"matched_lang_alias:{want}->{al}"
+                    return ord_i, {"audio_index": ord_i, **a, "selection_reason": tag}
 
     raw_s = str(audio_index_arg or "auto").strip().lower()
     if raw_s not in ("auto", "-1", ""):
@@ -2402,8 +2258,7 @@ def _resolve_audio_track(
         meta = a_streams[idx] if 0 <= idx < len(a_streams) else {"lang": "und", "title": ""}
         return idx, {"audio_index": idx, **meta, "selection_reason": "explicit_index"}
 
-    if a_streams:
-        rec = recommend_media_tracks([], a_streams, [])
+    if a_streams and rec is not None:
         idx = int(rec["recommended_audio_index"])
         meta = a_streams[idx] if 0 <= idx < len(a_streams) else {"lang": "und", "title": ""}
         return idx, {"audio_index": idx, **meta, "selection_reason": "auto_original_audio"}
@@ -2854,72 +2709,60 @@ def cmd_build_plan(args: argparse.Namespace) -> None:
             exit_code=EXIT_BLOCKED,
         )
 
+    def _apply_decision(item: dict, dec: dict, is_audio: bool = False) -> Tuple[bool, bool]:
+        """Apply one proof or audio decision in-place. Returns `(dropped, revised)`."""
+        act = str(dec.get("action", "keep_edit")).strip().lower()
+        if act in ("drop_edit", "drop_insert"):
+            return True, False
+        if is_audio:
+            for fld in ("audio_clip", "audio_status", "heard_verbatim"):
+                if dec.get(fld) is not None:
+                    item[fld] = dec[fld]
+        if str(dec.get("zh") or "").strip():
+            item["zh"] = str(dec["zh"])
+        if act == "revise_edit":
+            if "en" in dec and dec["en"] is not None:
+                item["en"] = str(dec["en"])
+        elif str(dec.get("en") or "").strip():
+            item["en"] = str(dec["en"])
+        if dec.get("note"):
+            item["note"] = dec["note"]
+        return False, act == "revise_edit"
+
     final_edits: List[dict] = []
     dropped_edits: List[dict] = []
     revised_edits = 0
     for idx, ed in enumerate(mf.get("edits", [])):
         ed2 = dict(ed)
-        # 1) Apply bitmap proof-sheet decision first (e.g. drop OCR false positives!)
         pv = proof_by_edit_idx.get(idx)
         if pv is None and ed2.get("sup_event_id") is not None:
             pv = proof_by_ev.get(int(ed2["sup_event_id"]))
         if pv is not None:
-            pact = str(pv.get("action", "keep_edit")).strip().lower()
-            if pact == "drop_edit":
+            drop, rev = _apply_decision(ed2, pv, is_audio=False)
+            if drop:
                 dropped_edits.append({
-                    "index": idx,
-                    "sup_event_id": ed2.get("sup_event_id"),
-                    "line_num": ed2.get("line_num"),
-                    "reason": "proof_sheet_drop",
-                    "note": pv.get("note", "OCR false positive dropped after bitmap check"),
+                    "index": idx, "sup_event_id": ed2.get("sup_event_id"), "line_num": ed2.get("line_num"),
+                    "reason": "proof_sheet_drop", "note": pv.get("note", "OCR false positive dropped after bitmap check"),
                 })
                 continue
-            if pact == "revise_edit":
-                revised_edits += 1
-            if str(pv.get("zh") or "").strip():
-                ed2["zh"] = str(pv["zh"])
-            if pact == "revise_edit":
-                if "en" in pv and pv["en"] is not None:
-                    ed2["en"] = str(pv["en"])
-            elif str(pv.get("en") or "").strip():
-                ed2["en"] = str(pv["en"])
-            if pv.get("note"):
-                ed2["note"] = pv["note"]
+            revised_edits += int(rev)
 
-        # 2) Apply audio verification decision
         v = ver_by_edit_idx.get(idx)
         if v is None and ed2.get("sup_event_id") is not None:
             v = ver_by_ev.get(int(ed2["sup_event_id"]))
         if v is None and ed2.get("line_num") is not None:
             v = ver_by_line.get(int(ed2["line_num"]))
         if v is not None:
-            act = str(v.get("action", "keep_edit")).strip().lower()
-            if act == "drop_edit":
+            drop, rev = _apply_decision(ed2, v, is_audio=True)
+            if drop:
                 dropped_edits.append({
-                    "index": idx,
-                    "sup_event_id": ed2.get("sup_event_id"),
-                    "line_num": ed2.get("line_num"),
-                    "heard_verbatim": v.get("heard_verbatim", ""),
-                    "note": v.get("note", ""),
+                    "index": idx, "sup_event_id": ed2.get("sup_event_id"), "line_num": ed2.get("line_num"),
+                    "heard_verbatim": v.get("heard_verbatim", ""), "note": v.get("note", ""),
                 })
                 continue
-            if act == "revise_edit":
-                revised_edits += 1
-            for fld in ("audio_clip", "audio_status", "heard_verbatim"):
-                if v.get(fld) is not None:
-                    ed2[fld] = v[fld]
-            if str(v.get("zh") or "").strip():
-                ed2["zh"] = str(v["zh"])
-            if act == "revise_edit":
-                if "en" in v and v["en"] is not None:
-                    ed2["en"] = str(v["en"])
-            elif str(v.get("en") or "").strip():
-                ed2["en"] = str(v["en"])
-            if v.get("note"):
-                ed2["note"] = v["note"]
+            revised_edits += int(rev)
         final_edits.append(ed2)
 
-    # Append any newly spotted edits discovered while inspecting LOW_OCR / SANITY bitmaps in proof-sheet
     if proof_added_edits:
         existing_ev_final = {int(e["sup_event_id"]) for e in final_edits if e.get("sup_event_id") is not None}
         for pa in proof_added_edits:
@@ -2932,38 +2775,21 @@ def cmd_build_plan(args: argparse.Namespace) -> None:
         ins2 = dict(ins)
         pv = proof_by_ins_idx.get(idx)
         if pv is not None:
-            pact = str(pv.get("action", "keep_edit")).strip().lower()
-            if pact in ("drop_edit", "drop_insert"):
+            drop, _ = _apply_decision(ins2, pv, is_audio=False)
+            if drop:
                 dropped_inserts.append({"index": idx, "start_sec": ins2.get("start_sec"), "reason": "proof_sheet_drop", "note": pv.get("note", "")})
                 continue
-            if str(pv.get("zh") or "").strip():
-                ins2["zh"] = str(pv["zh"])
-            if pact == "revise_edit" and "en" in pv and pv["en"] is not None:
-                ins2["en"] = str(pv["en"])
         v = ver_by_ins_idx.get(idx)
         if v is not None:
-            act = str(v.get("action", "keep_edit")).strip().lower()
-            if act == "drop_edit":
+            drop, _ = _apply_decision(ins2, v, is_audio=True)
+            if drop:
                 dropped_inserts.append({"index": idx, "start_sec": ins2.get("start_sec"), "note": v.get("note", "")})
                 continue
-            for fld in ("audio_clip", "audio_status", "heard_verbatim"):
-                if v.get(fld) is not None:
-                    ins2[fld] = v[fld]
-            if str(v.get("zh") or "").strip():
-                ins2["zh"] = str(v["zh"])
-            if act == "revise_edit":
-                if "en" in v and v["en"] is not None:
-                    ins2["en"] = str(v["en"])
-            elif str(v.get("en") or "").strip():
-                ins2["en"] = str(v["en"])
-            if v.get("note"):
-                ins2["note"] = v["note"]
         final_inserts.append(ins2)
 
     strip_regions = json.loads(Path(args.strip_regions).read_text(encoding="utf-8-sig")) if args.strip_regions else []
     strip_ids = [int(x) for x in args.strip_event_ids.split(",") if x.strip()] if args.strip_event_ids else []
-    rt_mode_raw = str(getattr(args, "retypeset_mode", "edits_only") or "edits_only").strip().lower()
-    rt_mode = "edits_only" if rt_mode_raw in ("edits_only", "keep_original", "") else rt_mode_raw
+    rt_mode = str(getattr(args, "retypeset_mode", "edits_only") or "edits_only").strip().lower()
     plan: dict = {
         "recolor_mode": args.recolor_mode,
         "retypeset_mode": rt_mode,
@@ -3011,52 +2837,22 @@ def cmd_onset(args: argparse.Namespace) -> None:
     ref_cues = parse_ref_sub(args.ref) if args.ref else []
     times = [parse_tc_or_sec(t) for t in args.times.split(",") if t.strip()]
     audio_idx, audio_track_info = _resolve_audio_track(Path(args.video), getattr(args, "audio_index", "auto"), getattr(args, "audio_lang", None))
-    audio_ch = int(audio_track_info.get("ch") or 2)
-    audio_layout = str(audio_track_info.get("layout") or "").lower()
-    use_fc = bool(args.center_only and audio_ch >= 3 and audio_layout not in ("mono", "stereo", "2.1", "quad", "4.0"))
-    af_cands = (["pan=mono|c0=FC,highpass=f=300,lowpass=f=3400", "highpass=f=300,lowpass=f=3400"] if use_fc else ["highpass=f=300,lowpass=f=3400"])
-    sr = 16000
+    af_cands = audio_filter_candidates(
+        int(audio_track_info.get("ch") or 2),
+        str(audio_track_info.get("layout") or ""),
+        center_only=bool(args.center_only),
+    )
     rows_out = []
     if not args.json:
         print(f"{'Target':>10} | {'SUP_start':>10} | {'REF_start':>10} | {'SpeechOnset':>11} | {'SUP-Onset':>10} | {'REF-Onset':>10}")
         print("-" * 78)
     for t in times:
-        t0 = max(0.0, t - 2.0)
-        dur = 4.5
-        ffmpeg_bin = find_ffmpeg(need_libass=False)
-        wav = None
-        for af in af_cands:
-            proc = subprocess.run(
-                [
-                    ffmpeg_bin, "-v", "error", "-ss", f"{t0:.3f}", "-t", f"{dur:.3f}",
-                    "-i", str(args.video),
-                    "-map", f"0:a:{audio_idx}",
-                    "-af", af,
-                    "-ac", "1", "-ar", str(sr), "-f", "f32le", "pipe:1",
-                ],
-                capture_output=True,
-            )
-            if proc.returncode == 0 and len(proc.stdout) >= 1280:
-                w_try = np.frombuffer(proc.stdout, dtype=np.float32)
-                if len(w_try) >= 320 and float(np.max(np.abs(w_try))) > 1e-4:
-                    wav = w_try
-                    break
-        if wav is None:
+        onset_t, used_af = detect_speech_onset(args.video, t, audio_idx, af_cands, timeout=None)
+        if used_af is None:
             continue
-        hop = 160  # 10ms
-        n_fr = len(wav) // hop
-        rms = np.sqrt(np.mean(wav[: n_fr * hop].reshape(n_fr, hop) ** 2, axis=1) + 1e-12)
         sup_ev = min(pgs.events, key=lambda e: abs(e["start"] / 90000.0 - t))
         sup_t = sup_ev["start"] / 90000.0
         ref_t = min(ref_cues, key=lambda c: abs(c["start"] - t))["start"] if ref_cues else None
-        i0 = max(0, int((t - 0.6 - t0) * 100))
-        i1 = min(n_fr, int((t + 1.2 - t0) * 100))
-        seg = rms[i0:i1]
-        noise = float(np.percentile(rms, 15))
-        peak = float(np.max(seg)) if len(seg) else noise
-        thr = max(noise * 3.0, noise + 0.12 * (peak - noise))
-        above = np.flatnonzero(seg >= thr)
-        onset_t = (t0 + (i0 + int(above[0])) * 0.01) if len(above) else None
         s_diff_ms = round((sup_t - onset_t) * 1000.0, 1) if onset_t is not None else None
         r_diff_ms = round((ref_t - onset_t) * 1000.0, 1) if (onset_t is not None and ref_t is not None) else None
         rows_out.append({
@@ -3157,45 +2953,17 @@ def _collect_season_files(season_dir: Path, max_depth: int = 2) -> Tuple[List[Pa
 
 def _probe_video_summary(vf: Path) -> dict:
     try:
-        res = _probe_streams(vf)
-        info = res["info"]
-        v_streams, a_streams, s_streams = [], [], []
-        for s in info.get("streams", []):
-            ct = s.get("codec_type")
-            tags = s.get("tags", {})
-            disp = s.get("disposition", {})
-            if ct == "video" and not disp.get("attached_pic"):
-                v_streams.append({
-                    "index": s["index"], "codec": s.get("codec_name"),
-                    "w": s.get("width"), "h": s.get("height"),
-                    "r_fps": s.get("r_frame_rate"), "avg_fps": s.get("avg_frame_rate"),
-                    "color_transfer": s.get("color_transfer", ""),
-                })
-            elif ct == "audio":
-                a_streams.append({
-                    "index": s["index"], "codec": s.get("codec_name"),
-                    "ch": s.get("channels"), "lang": tags.get("language", ""),
-                    "title": tags.get("title", ""), "default": bool(disp.get("default")),
-                    "visual_impaired": bool(disp.get("visual_impaired")),
-                })
-            elif ct == "subtitle":
-                s_streams.append({
-                    "index": s["index"], "codec": s.get("codec_name"),
-                    "lang": tags.get("language", ""), "title": tags.get("title", ""),
-                    "default": bool(disp.get("default")), "forced": bool(disp.get("forced")),
-                    "hearing_impaired": bool(disp.get("hearing_impaired")),
-                })
-        recs = recommend_media_tracks(v_streams, a_streams, s_streams)
-        v0 = v_streams[0] if v_streams else {}
+        pr = probe_media_streams(vf)
+        v0 = pr["video"][0] if pr["video"] else {}
         return {
             "ok": True,
-            "duration_sec": round(float(info.get("format", {}).get("duration", 0)), 3),
+            "duration_sec": pr["duration_sec"],
             "resolution": [v0.get("w"), v0.get("h")] if v0 else None,
             "r_fps": v0.get("r_fps"),
             "avg_fps": v0.get("avg_fps"),
             "color_transfer": v0.get("color_transfer") or "sdr",
-            "subtitle_streams_count": len(s_streams),
-            "recommendations": recs,
+            "subtitle_streams_count": len(pr["subtitle"]),
+            "recommendations": pr["recommendations"],
         }
     except Exception as exc:
         return {"ok": False, "error": str(exc)[:300]}
@@ -3208,20 +2976,12 @@ def _load_episode_canonical_terms(merged_path: Optional[Path], terms_path: Optio
         cand = merged_path.with_name("term_conflicts.json")
         if cand.is_file():
             terms_path = cand
-    if terms_path is not None and terms_path.is_file():
-        tdoc = json.loads(terms_path.read_text(encoding="utf-8-sig"))
-        for k, v in (tdoc.get("canonical_terms") or {}).items():
-            if str(k).strip() and str(v).strip():
-                out[str(k).strip()] = str(v).strip()
-    if merged_path is not None and merged_path.is_file():
-        mdoc = json.loads(merged_path.read_text(encoding="utf-8-sig"))
-        for k, v in (mdoc.get("canonical_terms") or {}).items():
-            if str(k).strip() and str(v).strip():
-                out[str(k).strip()] = str(v).strip()
-        # Backwards compatibility if a custom file stored a flat glossary dict
-        for k, v in (mdoc.get("glossary") or {}).items():
-            if str(k).strip() and str(v).strip() and str(k).strip() not in out:
-                out[str(k).strip()] = str(v).strip()
+    for src_p in (terms_path, merged_path):
+        if src_p is not None and src_p.is_file():
+            doc = json.loads(src_p.read_text(encoding="utf-8-sig"))
+            for k, v in (doc.get("canonical_terms") or {}).items():
+                if str(k).strip() and str(v).strip():
+                    out[str(k).strip()] = str(v).strip()
     return out
 
 
@@ -3456,41 +3216,56 @@ def cmd_season_scan(args: argparse.Namespace) -> None:
             )
 
 
+def _save_season_outputs(
+    manifest_p: Path,
+    manifest: dict,
+    registry: dict,
+    resolved_terms_path: Optional[str],
+    episode_rolled_up: Optional[str] = None,
+) -> Tuple[Path, Path, Path, Dict[str, str], List[dict], List[dict]]:
+    reg_path = Path(manifest.get("season_terms_registry") or (manifest_p.parent / "season_terms_registry.json"))
+    gloss_path = Path(manifest.get("season_glossary") or (manifest_p.parent / "season_glossary.json"))
+    conflicts_path = manifest_p.parent / "season_term_conflicts.json"
+    resolved_doc = json.loads(Path(resolved_terms_path).read_text(encoding="utf-8-sig")) if resolved_terms_path else None
+    season_glossary, conflicts, waived = _evaluate_season_registry(registry, resolved_terms=resolved_doc)
+
+    reg_path.write_text(json.dumps(registry, ensure_ascii=False, indent=2), encoding="utf-8")
+    gloss_path.write_text(json.dumps(season_glossary, ensure_ascii=False, indent=2), encoding="utf-8")
+    conflict_doc: dict = {
+        "rolled_up_episodes": registry.get("rolled_up_episodes", []),
+        "conflicts_count": len(conflicts),
+        "conflicts": conflicts,
+        "waived": waived,
+    }
+    if episode_rolled_up is not None:
+        conflict_doc = {"episode_rolled_up": episode_rolled_up, **conflict_doc}
+    conflicts_path.write_text(json.dumps(conflict_doc, ensure_ascii=False, indent=2), encoding="utf-8")
+    manifest_p.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    return reg_path, gloss_path, conflicts_path, season_glossary, conflicts, waived
+
+
 def cmd_season_rollup(args: argparse.Namespace) -> None:
     """Roll up one completed episode's verified canonical terms into season_terms_registry.json & season_glossary.json."""
     manifest_p = Path(args.manifest).resolve()
     manifest = json.loads(manifest_p.read_text(encoding="utf-8-sig"))
     reg_path = Path(manifest.get("season_terms_registry") or (manifest_p.parent / "season_terms_registry.json"))
-    gloss_path = Path(manifest.get("season_glossary") or (manifest_p.parent / "season_glossary.json"))
-    conflicts_path = manifest_p.parent / "season_term_conflicts.json"
-
     registry = json.loads(reg_path.read_text(encoding="utf-8-sig")) if reg_path.is_file() else {"rolled_up_episodes": [], "terms": {}}
+
     merged_p = Path(args.merged) if args.merged else None
     terms_p = Path(args.terms) if args.terms else None
     ep_terms = _load_episode_canonical_terms(merged_p, terms_p)
     touched = _merge_terms_into_registry(registry, args.episode, ep_terms)
 
-    resolved_doc = json.loads(Path(args.resolved_terms).read_text(encoding="utf-8-sig")) if args.resolved_terms else None
-    season_glossary, conflicts, waived = _evaluate_season_registry(registry, resolved_terms=resolved_doc)
-
-    reg_path.write_text(json.dumps(registry, ensure_ascii=False, indent=2), encoding="utf-8")
-    gloss_path.write_text(json.dumps(season_glossary, ensure_ascii=False, indent=2), encoding="utf-8")
-    conflicts_path.write_text(json.dumps({
-        "episode_rolled_up": args.episode,
-        "rolled_up_episodes": registry.get("rolled_up_episodes", []),
-        "conflicts_count": len(conflicts),
-        "conflicts": conflicts,
-        "waived": waived,
-    }, ensure_ascii=False, indent=2), encoding="utf-8")
-
-    # Update episode status in season_manifest.json
     for ep in manifest.get("episodes", []):
         if ep.get("episode_id") == args.episode:
             ep["status"] = "rolled_up"
             ep["merged_findings"] = str(merged_p.resolve()) if merged_p else ep.get("merged_findings")
             ep["terms_rolled_up_count"] = touched
             break
-    manifest_p.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    reg_path, gloss_path, conflicts_path, season_glossary, conflicts, waived = _save_season_outputs(
+        manifest_p, manifest, registry, args.resolved_terms, episode_rolled_up=args.episode,
+    )
 
     if conflicts and not args.allow_conflicts:
         fail_agent(
@@ -3537,9 +3312,6 @@ def cmd_season_check(args: argparse.Namespace) -> None:
     manifest_p = Path(args.manifest).resolve()
     manifest = json.loads(manifest_p.read_text(encoding="utf-8-sig"))
     reg_path = Path(manifest.get("season_terms_registry") or (manifest_p.parent / "season_terms_registry.json"))
-    gloss_path = Path(manifest.get("season_glossary") or (manifest_p.parent / "season_glossary.json"))
-    conflicts_path = manifest_p.parent / "season_term_conflicts.json"
-
     registry = json.loads(reg_path.read_text(encoding="utf-8-sig")) if reg_path.is_file() else {"rolled_up_episodes": [], "terms": {}}
 
     auto_rolled = []
@@ -3557,18 +3329,9 @@ def cmd_season_check(args: argparse.Namespace) -> None:
                     ep["terms_rolled_up_count"] = touched
                     auto_rolled.append(ep_id)
 
-    resolved_doc = json.loads(Path(args.resolved_terms).read_text(encoding="utf-8-sig")) if args.resolved_terms else None
-    season_glossary, conflicts, waived = _evaluate_season_registry(registry, resolved_terms=resolved_doc)
-
-    reg_path.write_text(json.dumps(registry, ensure_ascii=False, indent=2), encoding="utf-8")
-    gloss_path.write_text(json.dumps(season_glossary, ensure_ascii=False, indent=2), encoding="utf-8")
-    conflicts_path.write_text(json.dumps({
-        "rolled_up_episodes": registry.get("rolled_up_episodes", []),
-        "conflicts_count": len(conflicts),
-        "conflicts": conflicts,
-        "waived": waived,
-    }, ensure_ascii=False, indent=2), encoding="utf-8")
-    manifest_p.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    reg_path, gloss_path, conflicts_path, season_glossary, conflicts, waived = _save_season_outputs(
+        manifest_p, manifest, registry, args.resolved_terms,
+    )
 
     rolled_set = set(registry.get("rolled_up_episodes", []))
     all_eps = [ep.get("episode_id") for ep in manifest.get("episodes", [])]
@@ -3670,7 +3433,6 @@ def main() -> None:
     p3.add_argument("--review-mode", choices=["review", "spot", "full-vision", "style-only"], default="review", help="Audit mode: review (default: 0-token RapidOCR + compact TSV), spot (fast 40-row TSV or --spot-vision PNGs), full-vision, style-only")
     p3.add_argument("--batch-lines", type=int, default=500, help="Lines per compact TSV batch in `review` mode (default 500 -> ~2-3 batches/film)")
     p3.add_argument("--spot-samples", type=int, default=40, help="Target stratified sample lines in `spot` mode (default 40)")
-    p3.add_argument("--spot-ocr", action="store_true", help="Run full-film RapidOCR pre-scan during `spot` mode")
     p3.add_argument("--spot-vision", action="store_true", help="Force 1-2 PNG sheets (`spot_p*.png`) instead of fast 40-row TSV in `spot` mode")
     p3.add_argument("--all-nonbot-png", action="store_true", help="Render ALL non-bottom clusters as PNGs instead of 0-token ad-filtered confirmation PNGs")
     p3.add_argument("--no-skip-trivial", action="store_true", help="Keep uncontested 1-2 word trivial interjections (Yes/No/Okay) in review TSV")
@@ -3698,7 +3460,7 @@ def main() -> None:
     p_ps.add_argument("--audit-dir", help="Audit directory containing audit_index.json (auto-inferred from merged_findings manifest if omitted)")
     p_ps.add_argument("--ref", help="Optional reference .srt/.ass path")
     p_ps.add_argument("--out-dir", required=True, help="Output directory for proof_p*.png & proof_decisions_template.json")
-    p_ps.add_argument("--max-low-ocr", type=int, default=20, help="Max low-OCR-confidence rows to include (default 20)")
+    p_ps.add_argument("--max-low-ocr", type=int, default=30, help="Max low-OCR-confidence rows to include (default 30)")
     p_ps.add_argument("--sanity-samples", type=int, default=6, help="Extra evenly-spaced sanity rows to verify OCR quality (default 6)")
     p_ps.add_argument("--per-page", type=int, default=20, help="Rows per proof PNG page (default 20)")
     p_ps.add_argument("--json", action="store_true", help="Emit machine-readable JSON to stdout")
@@ -3755,7 +3517,7 @@ def main() -> None:
     p_bp.add_argument("--retime-json", help="Optional JSON file containing retime config ({scale, offset_ms} or {segments})")
     p_bp.add_argument("--no-calibrated-box", action="store_true", help="Do not embed calibrated_dialogue_box from merged_findings.json")
     p_bp.add_argument("--allow-pending", action="store_true", help="Allow pending_user_audio items into plan.json without blocking")
-    p_bp.add_argument("--retypeset-mode", choices=["edits_only", "all_bottom_dialogue", "keep_original"], default="edits_only", help="Retypeset mode: edits_only (default lossless PDS) or all_bottom_dialogue (rebuild all bottom lines in 方正粗圆_GBK)")
+    p_bp.add_argument("--retypeset-mode", choices=["edits_only", "all_bottom_dialogue"], default="edits_only", help="Retypeset mode: edits_only (default lossless PDS) or all_bottom_dialogue (rebuild all bottom lines in 方正粗圆_GBK)")
     p_bp.add_argument("--retypeset-source", help="Optional verified .srt/.ass path supplying text for unmodified bottom lines in all_bottom_dialogue mode")
     p_bp.add_argument("--json", action="store_true", help="Emit machine-readable JSON to stdout")
     p_bp.set_defaults(func=cmd_build_plan)

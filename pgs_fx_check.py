@@ -25,12 +25,13 @@ import sys
 sys.dont_write_bytecode = True
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from pgs_core import (
     DEFAULT_DIALOGUE_BOX,
     EXIT_BLOCKED,
     FastPgs,
+    build_retime_timeline,
     calibrate_dialogue_box,
     decode_rle_grid,
     emit_agent_json,
@@ -39,10 +40,10 @@ from pgs_core import (
     encode_rle_grid,
     ensure_utf8_console,
     find_ffmpeg,
+    find_transparent_gap,
     fmt_tc,
     is_top_bar_lyric_or_note,
     load_ui_font,
-    matches_dialogue_box,
     matches_strip_region,
     obj_bbox,
     parse_pcs,
@@ -83,39 +84,6 @@ def classify_event_objs(ev: dict, box_cfg: dict, canvas_h: int) -> Tuple[list, l
         if y < y_min_px and (y + h) >= y2_min_px:
             flat_mixed.append((r, od))
     return bot_objs, nonbot_objs, flat_mixed
-
-
-def find_transparent_gap(
-    od: dict,
-    pal: Dict[int, Tuple[int, int, int, int]],
-    base_y: int,
-    search_y_min: int,
-    search_y_max: int,
-    min_gap: int = 12,
-) -> Optional[Tuple[int, int]]:
-    """Find largest 100%-transparent horizontal row band overlapping [search_y_min, search_y_max]."""
-    grid = decode_rle_grid(od["rle"], od["w"], od["h"])
-    a_lut = np.array([pal.get(i, (16, 128, 128, 0))[3] for i in range(256)], dtype=np.uint8)
-    row_nonempty = np.any(a_lut[grid] > 0, axis=1)
-    gaps = []
-    in_gap = False
-    g0 = 0
-    for dy, nonempty in enumerate(row_nonempty.tolist()):
-        sy = base_y + dy
-        if not nonempty:
-            if not in_gap:
-                in_gap = True
-                g0 = sy
-        else:
-            if in_gap:
-                gaps.append((g0, sy - 1))
-                in_gap = False
-    best = None
-    for a, b in gaps:
-        if (b - a + 1) >= min_gap and b >= search_y_min and a <= search_y_max:
-            if best is None or (b - a) > (best[1] - best[0]):
-                best = (a, b)
-    return best
 
 
 def decode_true_pts_window(
@@ -701,26 +669,12 @@ def cmd_diff(args: argparse.Namespace) -> None:
             box_cfg.update(plan_doc["dialogue_box"])
             box_cfg["y_split_1080"] = int(box_cfg.get("y_min", 930))
 
-    pw_tl = None
-    sc = 1.0
-    off_ticks = 0.0
-    if retime_cfg:
-        if retime_cfg.get("segments"):
-            from sync_core.timeline import PiecewiseTimeline
-            pw_tl = PiecewiseTimeline(retime_cfg["segments"])
-        else:
-            sc_raw = retime_cfg.get("scale", 1)
-            sc = float(fractions.Fraction(str(sc_raw).strip())) if sc_raw is not None else 1.0
-            off_ticks = float(retime_cfg.get("offset_ms", 0.0)) * 90.0
+    retime_tl = build_retime_timeline(retime_cfg)
 
     def _map_pts_ticks(pts_ticks: Optional[int]) -> Optional[int]:
-        if pts_ticks is None:
-            return None
-        if pw_tl is not None:
-            return int(pw_tl.quantize(fractions.Fraction(pts_ticks, 90000), 90000, maximum=0xFFFFFFFF))
-        if sc != 1.0 or abs(off_ticks) > 1e-9:
-            return int(round(pts_ticks * sc + off_ticks))
-        return pts_ticks
+        if pts_ticks is None or retime_tl is None:
+            return pts_ticks
+        return int(retime_tl.quantize(fractions.Fraction(pts_ticks, 90000), 90000, maximum=0xFFFFFFFF))
 
     y_split_1080 = int(box_cfg.get("y_split_1080", box_cfg.get("y_min", 930)))
     y_split = int(round(y_split_1080 * ch / 1080.0))

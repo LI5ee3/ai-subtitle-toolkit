@@ -30,6 +30,9 @@ from typing import Dict, List, Optional, Tuple
 
 from pgs_core import (
     EXIT_BLOCKED,
+    STYLE_NAME,
+    build_review_rules,
+    build_spec_ass_header,
     emit_agent_json,
     ensure_utf8_console,
     escape_ffmpeg_filter_path,
@@ -40,33 +43,29 @@ from pgs_core import (
     fmt_tc,
     generate_deterministic_autofixes,
     load_glossary,
-    normalize_lang_code,
     parse_ref_sub,
     parse_tc_or_sec,
     prescan_aligned_rows,
+    read_ref_metadata,
     sanitize_ass_text,
     select_spot_check_rows,
+    spec_ass_style_line,
+    spec_ass_style_params,
     win_long_path,
     write_compact_tsv_batches,
 )
-
-STYLE_NAME = "统一对白"
 
 PROTECTED_TAG_RE = re.compile(
     r"\\(?:(?:pos|move|org|i?clip)\(|p[1-9]\d*(?![A-Za-z])|(?:k[fot]?|K)\d|(?:fr[xyz]?|fa[xy])[0-9.+\-])"
 )
 
-STRIP_INLINE_TAG_RE = re.compile(
+_STRIP_TAG_PREFIX = (
     r"\\(?:fn[^\\}]*|fs[0-9.+-]+|r[^\\}]*|[1-4]?c&?H?[0-9A-Fa-f]*&?|alpha&?H?[0-9A-Fa-f]*&?|[1-4]a&?H?[0-9A-Fa-f]*&?|"
-    r"bord[0-9.+-]+|xbord[0-9.+-]+|ybord[0-9.+-]+|shad[0-9.+-]+|xshad[0-9.+-]+|yshad[0-9.+-]+|"
-    r"b[0-9]+|i[01]|u[01]|s[01]|fscx[0-9.+-]+|fscy[0-9.+-]+|fsp[0-9.+-]+|blur[0-9.+-]+|be[0-9.+-]+|an[1-9]|a[0-9]+)"
+    r"bord[0-9.+-]+|xbord[0-9.+-]+|ybord[0-9.+-]+|shad[0-9.+-]+|xshad[0-9.+-]+|yshad[0-9.+-]+|b[0-9]+|"
 )
-
-STRIP_INLINE_TAG_KEEP_ITALIC_RE = re.compile(
-    r"\\(?:fn[^\\}]*|fs[0-9.+-]+|r[^\\}]*|[1-4]?c&?H?[0-9A-Fa-f]*&?|alpha&?H?[0-9A-Fa-f]*&?|[1-4]a&?H?[0-9A-Fa-f]*&?|"
-    r"bord[0-9.+-]+|xbord[0-9.+-]+|ybord[0-9.+-]+|shad[0-9.+-]+|xshad[0-9.+-]+|yshad[0-9.+-]+|"
-    r"b[0-9]+|u[01]|s[01]|fscx[0-9.+-]+|fscy[0-9.+-]+|fsp[0-9.+-]+|blur[0-9.+-]+|be[0-9.+-]+|an[1-9]|a[0-9]+)"
-)
+_STRIP_TAG_SUFFIX = r"u[01]|s[01]|fscx[0-9.+-]+|fscy[0-9.+-]+|fsp[0-9.+-]+|blur[0-9.+-]+|be[0-9.+-]+|an[1-9]|a[0-9]+)"
+STRIP_INLINE_TAG_RE = re.compile(_STRIP_TAG_PREFIX + r"i[01]|" + _STRIP_TAG_SUFFIX)
+STRIP_INLINE_TAG_KEEP_ITALIC_RE = re.compile(_STRIP_TAG_PREFIX + _STRIP_TAG_SUFFIX)
 
 DEFAULT_NON_DIALOGUE_STYLE_RE = re.compile(
     r"(?:sign|屏幕|贴字|路牌|注释|note|lyric|歌词|片名|title|credit|制作|字幕组|特效|fx|op|ed|kara|卡拉|前情|recap|staff)",
@@ -82,11 +81,6 @@ NON_CJK_SCRIPT_RE = re.compile(r"[A-Za-z\u00C0-\u024F\u0400-\u04FF\u3040-\u30FF\
 ASS_TAG_BLOCK_RE = re.compile(r"\{([^}]*)\}")
 ITALIC_TAG_RE = re.compile(r"\{[^}]*\\i1\b[^}]*\}")
 AN8_TAG_RE = re.compile(r"\{[^}]*\\an8\b[^}]*\}")
-
-
-def fmt_num(v: float) -> str:
-    r = round(v, 2)
-    return str(int(r)) if r == int(r) else f"{r:.2f}"
 
 
 def sec_to_ass_tc(sec: float) -> str:
@@ -244,33 +238,8 @@ def detect_split_bilingual_pairs(
 def srt_to_ass_lines(srt_path: Path, play_x: int = 1920, play_y: int = 1080) -> List[str]:
     """Convert an .srt subtitle into canonical 方正粗圆_GBK spec .ass lines (YCbCr Matrix: None)."""
     txt = read_text_auto(srt_path)
-    sy = play_y / 1080.0
-    sx = play_x / 1920.0
-    fs_zh_s = fmt_num(75.0 * sy)
-    fs_en_s = fmt_num(50.0 * sy)
-    bord_s = fmt_num(2.0 * sy)
-    mx = int(round(10.0 * sx))
-    my = int(round(10.0 * sy))
-
-    out = [
-        "[Script Info]",
-        "ScriptType: v4.00+",
-        f"PlayResX: {play_x}",
-        f"PlayResY: {play_y}",
-        "WrapStyle: 0",
-        "ScaledBorderAndShadow: yes",
-        "YCbCr Matrix: None",
-        "",
-        "[V4+ Styles]",
-        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
-        "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
-        "Alignment, MarginL, MarginR, MarginV, Encoding",
-        f"Style: {STYLE_NAME},方正粗圆_GBK,{fs_zh_s},&H00E4E4E8,&H000000FF,&H00000000,&H00000000,"
-        f"0,0,0,0,100,100,0,0,1,{bord_s},{bord_s},2,{mx},{mx},{my},1",
-        "",
-        "[Events]",
-        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
-    ]
+    _, fs_en_s, _, _, _ = spec_ass_style_params(play_x, play_y)
+    out = build_spec_ass_header(play_x, play_y)
     for block in re.split(r"\r?\n\r?\n+", txt.strip()):
         ls = [l.strip() for l in block.splitlines() if l.strip()]
         if len(ls) < 2:
@@ -336,26 +305,6 @@ def verify_ass_with_libass(ass_path: Path, font_dir: str, out_png: Optional[Path
     }
 
 
-def _resolve_ref_metadata(ref_path: Optional[Path], explicit_origin: Optional[str] = None) -> Tuple[str, str]:
-    """Read `<ref>.meta.json` produced by `pgs_audit.py extract-ref` to determine `ref_origin` and `ref_lang`."""
-    ref_origin = "unknown"
-    ref_lang = "und"
-    if ref_path is not None:
-        mp = ref_path.with_name(ref_path.name + ".meta.json")
-        if mp.is_file():
-            try:
-                md = json.loads(mp.read_text(encoding="utf-8-sig"))
-                ref_origin = str(md.get("ref_origin") or "text")
-                ref_lang = str(md.get("lang") or "und")
-            except Exception:
-                ref_origin = "text"
-        else:
-            ref_origin = "text"
-    if explicit_origin:
-        ref_origin = explicit_origin.strip().lower()
-    return ref_origin, ref_lang
-
-
 def export_text_batches(
     dialogue_rows: List[dict],
     out_dir: Path,
@@ -390,7 +339,7 @@ def export_text_batches(
         mode = "review"
     eff_lines_per_batch = int(lines_per_batch) if lines_per_batch is not None else (500 if mode == "review" else 120)
 
-    resolved_origin, ref_lang = _resolve_ref_metadata(ref_path, explicit_origin=ref_origin)
+    resolved_origin, ref_lang = read_ref_metadata(ref_path, explicit_origin=ref_origin)
     ref_cues = parse_ref_sub(ref_path) if ref_path else []
     sec_ref_cues = parse_ref_sub(secondary_ref_path) if secondary_ref_path else []
     forced_cues = parse_ref_sub(forced_ref_path) if forced_ref_path else []
@@ -501,23 +450,7 @@ def export_text_batches(
     index_path = out_dir / "text_audit_index.json"
     index_path.write_text(json.dumps(aligned_rows, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    review_rules: List[str] = []
-    if resolved_origin == "pgs_ocr":
-        review_rules.append(
-            "WARNING: `ref_text` was produced by PGS OCR (`ref_origin='pgs_ocr'`) and may contain OCR typos "
-            "(e.g. I/l, rn/m, 0/O). Never overwrite clean target-subtitle text based solely on ref OCR typos; "
-            "verify via direct audio if unsure."
-        )
-    if normalize_lang_code(source_audio_lang) == "zh":
-        review_rules.append(
-            f"ORIGINAL AUDIO IS CHINESE (`{source_audio_lang}`): Spoken Chinese is the ground truth, not English localization. "
-            "Only fix typos/punctuation/timing; never back-translate English over faithful spoken Chinese."
-        )
-    if forced_cues:
-        review_rules.append(
-            "Rows marked `forced_overlap: true` / `FORCED` occur during non-primary-language speech. "
-            "Never back-translate localized `ref_text` over faithful native speech; mark conflicts `disputed` for audio verification."
-        )
+    review_rules = build_review_rules(resolved_origin, source_audio_lang, bool(forced_cues))
 
     tsv_paths: List[str] = []
     spot_rows: List[dict] = []
@@ -690,7 +623,6 @@ def export_text_batches(
         "spot_sampled_rows_count": len(spot_rows) if mode == "spot" else None,
         "escalation_threshold": {"max_defects": 3, "max_defect_rate": 0.08} if mode == "spot" else None,
         "lines_per_batch": step,
-        "recommended_max_batch_size": 5,
         "batches_in_dir": str(batches_in_dir.resolve()),
         "batches_out_dir": str(batches_out_dir.resolve()),
         "protocol": protocol_text,
@@ -744,7 +676,7 @@ def main() -> None:
     ap.add_argument("--plan", help="Optional unified plan.json ({edits, inserts}) with audio_status verification")
     ap.add_argument("--strict-audio", action="store_true", help="Hard-enforce audio verification on --plan")
     ap.add_argument("--export-batches", help="Export pure-text AI Agent review batches into this directory")
-    ap.add_argument("--review-mode", choices=["review", "spot", "full"], default="review", help="Batch export mode: review (default: compact TSV 350 lines/batch + 0-token pre-scan), spot (1 tiny stratified spot TSV), full (legacy 120-line JSON)")
+    ap.add_argument("--review-mode", choices=["review", "spot", "full"], default="review", help="Batch export mode: review (default: compact TSV 500 lines/batch + 0-token pre-scan), spot (1 tiny stratified spot TSV), full (legacy 120-line JSON)")
     ap.add_argument("--spot-samples", type=int, default=40, help="Target stratified sample lines in `spot` mode (default 40)")
     ap.add_argument("--ref", help="Optional official reference .srt/.ass for --export-batches alignment")
     ap.add_argument("--ref-origin", choices=["text", "pgs_ocr", "unknown"], help="Override reference origin (auto-read from <ref>.meta.json if omitted)")
@@ -782,17 +714,8 @@ def main() -> None:
         elif ls.lower().startswith("wrapstyle:"):
             orig_wrap = int(ls.split(":", 1)[1].strip())
 
-    sy = play_y / 1080.0
-    sx = play_x / 1920.0
-    fs_zh_s = fmt_num(75.0 * sy)
-    fs_en_s = fmt_num(50.0 * sy)
-    bord_s = fmt_num(2.0 * sy)
-    mx = int(round(10.0 * sx))
-    my = int(round(10.0 * sy))
-    new_style_line = (
-        f"Style: {STYLE_NAME},方正粗圆_GBK,{fs_zh_s},&H00E4E4E8,&H000000FF,&H00000000,&H00000000,"
-        f"0,0,0,0,100,100,0,0,1,{bord_s},{bord_s},2,{mx},{mx},{my},1"
-    )
+    fs_zh_s, fs_en_s, _, _, _ = spec_ass_style_params(play_x, play_y)
+    new_style_line = spec_ass_style_line(play_x, play_y)
 
     allow_styles = {s.strip() for s in args.dialogue_styles.split(",") if s.strip()} if args.dialogue_styles else None
     deny_styles = {s.strip() for s in args.exclude_styles.split(",") if s.strip()} if args.exclude_styles else set()

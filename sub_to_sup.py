@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import argparse
 import fractions
-import json
 import re
 import shutil
 import subprocess
@@ -26,16 +25,17 @@ import sys
 sys.dont_write_bytecode = True
 import time
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 from PIL import Image, ImageDraw
 
-from ass_unify import STYLE_NAME, read_text_auto, srt_to_ass_lines
+from ass_unify import read_text_auto, srt_to_ass_lines
 from pgs_core import (
     EXIT_BLOCKED,
     EXIT_ENV_ERROR,
     EXIT_OK,
+    STYLE_NAME,
     FastPgs,
     emit_agent_json,
     emit_clear_ds,

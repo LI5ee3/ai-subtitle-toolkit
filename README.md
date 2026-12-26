@@ -48,7 +48,7 @@
 
 <br>
 
-工具集由 **24 个确定性 Python 模块**构成，通过宏编排器 `sub_pipeline.py` 将过去需要 ~18 轮交互的繁琐流程收束为 **4–5 轮零胶水代码工作流**：
+工具集由 **22 个确定性 Python 模块**构成，通过宏编排器 `sub_pipeline.py` 将过去需要 ~18 轮交互的繁琐流程收束为 **4–5 轮零胶水代码工作流**：
 
 - **Path A · `SUP / PGS` 图形字幕**：适用于蓝光原盘 / 4K UHD Remux 外挂或内封 PGS，走二进制无损混合修补（`pgs_core` + `pgs_patch` + `pgs_fx_check`），支持单句替换、全片重排（`all_bottom_dialogue`）、调色与区域清除。
 - **Path B · `ASS / SSA / SRT` 文本字幕**：自动合并分轨双语、剥离字幕组跑马灯与广告署名、统一对白样式并完整保留卡拉 OK / 定位贴字 / 特效标签（`ass_unify`），可选通过 `sub_to_sup` 直接编译为规范蓝光 `.sup`。

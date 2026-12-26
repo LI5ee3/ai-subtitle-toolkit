@@ -1,10 +1,8 @@
-import math,csv,re
+import math,re,textwrap
 from pathlib import Path
 import numpy as np
-from PIL import Image,ImageDraw,ImageFont
-from .reporting import csv_write
-from .timeline import decimal
-from .textio import sha_file
+from PIL import Image,ImageDraw
+from .textio import csv_write,sha_file
 
 _PLACEHOLDER_RE=re.compile(r'^[\s\-–—_.,!?;:♪♫…"\'()\[\]]+$')
 
@@ -26,19 +24,6 @@ def _is_dialogue_sup_event(doc, ev):
         return False
     except Exception:
         return True
-
-def _load_cjk_font(size=18):
-    for p in (
-        r'C:\Windows\Fonts\msyh.ttc',
-        r'C:\Windows\Fonts\simhei.ttf',
-        '/System/Library/Fonts/PingFang.ttc',
-        '/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc',
-        '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',
-    ):
-        if Path(p).is_file():
-            try:return ImageFont.truetype(p,size)
-            except Exception:pass
-    return ImageFont.load_default(size=size)
 
 def candidate_pairs(source,reference,out,count=None,duration=None):
     se_all=[e for e in source.events if e.end is None or e.end-e.start>=.8]
@@ -72,14 +57,14 @@ def candidate_pairs(source,reference,out,count=None,duration=None):
     for target in np.linspace(x[0],x[-1],min(count,len(se))):
         e=min((e for e in se if e.id not in used),key=lambda e:abs(float(e.start)-target));used.add(e.id);r=re_ev[int(near(np.array([float(e.start)*best[1]+best[2]]))[0])]
         rows.append(dict(id=str(len(rows)+1),source_event_id=e.id,reference_event_id=r.id,source_seconds=str(e.start),target_seconds=str(r.start),verified='false',confidence='unverified',evidence='',type='dialogue_or_verified_visual_event',source_sha256=source_sha,reference_sha256=reference_sha))
-    csv_write(Path(out)/'candidate_anchors.csv',rows,list(rows[0]));font=_load_cjk_font(18)
+    csv_write(Path(out)/'candidate_anchors.csv',rows,list(rows[0]))
+    import pgs_core
+    font=pgs_core.load_ui_font(18)
     def picture(doc,e):
         if doc.format=='sup':
             from .formats.pgs_decode import render
             return render(doc.raw_events[int(e.id)-1]['frame'])
         im=Image.new('RGBA',(740,200),(0,0,0,0));d=ImageDraw.Draw(im);text=e.meta.get('visible_text',e.text)
-        # Visible text is also saved in candidate JSON if the fallback font lacks glyph coverage.
-        import textwrap
         d.multiline_text((5,5),'\n'.join(textwrap.wrap(text,65)),font=font,fill='white');return im
     def render_page(part,path,contexts=False):
         sheet=Image.new('RGB',(1600,len(part)*280),(23,27,35));d=ImageDraw.Draw(sheet)

@@ -10,6 +10,7 @@ Designed around the 方正粗圆_GBK subtitle specification:
 """
 from __future__ import annotations
 
+import difflib
 import hashlib
 import importlib.util
 import json
@@ -25,10 +26,25 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 TARGET_RGB = (232, 228, 228)  # #E8E4E4
+STYLE_NAME = "统一对白"
 EXIT_OK = 0
 EXIT_BLOCKED = 2
 EXIT_ENV_ERROR = 3
 _FFMPEG_LIBASS_CACHE: Dict[str, bool] = {}
+_CENTERLESS_LAYOUTS = {"mono", "stereo", "2.1", "quad", "4.0"}
+
+
+def fmt_num(v: float) -> str:
+    r = round(v, 2)
+    return str(int(r)) if r == int(r) else f"{r:.2f}"
+
+
+def sha256_file(path: str | Path) -> str:
+    h = hashlib.sha256()
+    with Path(win_long_path(path)).open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def emit_agent_json(payload: Dict[str, Any]) -> None:
@@ -133,6 +149,36 @@ def stage_short_path_for_tool(src: Path, scratch_dir: Path, stage_name: str = "s
     return src, False
 
 
+def find_transparent_gap(
+    od: dict,
+    pal: Dict[int, Tuple[int, int, int, int]],
+    base_y: int,
+    search_y_min: int,
+    search_y_max: int,
+    min_gap: int = 12,
+) -> Optional[Tuple[int, int]]:
+    """Find largest 100%-transparent horizontal row band overlapping [search_y_min, search_y_max]."""
+    grid = decode_rle_grid(od["rle"], od["w"], od["h"])
+    a_lut = np.array([pal.get(i, (16, 128, 128, 0))[3] for i in range(256)], dtype=np.uint8)
+    row_nonempty = np.any(a_lut[grid] > 0, axis=1)
+    best = None
+    in_gap = False
+    g0 = 0
+    for dy, nonempty in enumerate(row_nonempty.tolist()):
+        sy = base_y + dy
+        if not nonempty:
+            if not in_gap:
+                in_gap = True
+                g0 = sy
+        elif in_gap:
+            a, b = g0, sy - 1
+            if (b - a + 1) >= min_gap and b >= search_y_min and a <= search_y_max:
+                if best is None or (b - a) > (best[1] - best[0]):
+                    best = (a, b)
+            in_gap = False
+    return best
+
+
 def find_flattened_mixed_events(pgs: "FastPgs", box_cfg: Optional[dict] = None, min_gap: int = 12) -> List[dict]:
     """Detect single-ODS events that truly flatten upper FX + bottom dialogue into one bitmap.
     Auto-calibrates bottom dialogue y1/y2 baseline from pure bottom dialogues in the SUP and verifies
@@ -144,7 +190,6 @@ def find_flattened_mixed_events(pgs: "FastPgs", box_cfg: Optional[dict] = None, 
     ch = pgs.canvas[1]
     scale = ch / 1080.0
 
-    # Auto-calibrate bottom dialogue vertical band from this SUP's actual bottom dialogues (union-bbox aware)
     bot_y1s: List[int] = []
     bot_y2s: List[int] = []
     for ev in pgs.events:
@@ -174,27 +219,12 @@ def find_flattened_mixed_events(pgs: "FastPgs", box_cfg: Optional[dict] = None, 
         st = ev["start"] / 90000.0
         if not (y < dlg_y1 and y2 >= dlg_y2_min):
             continue
-        # Verify a genuine 100%-transparent horizontal gap above the bottom dialogue band
-        grid = decode_rle_grid(od["rle"], od["w"], od["h"])
-        a_lut = np.array([ev["pal"].get(i, (16, 128, 128, 0))[3] for i in range(256)], dtype=np.uint8)
-        row_nonempty = np.any(a_lut[grid] > 0, axis=1)
-        s_lo = max(y + 8, dlg_y1 - int(round(160 * scale)))
-        s_hi = min(y2 - 8, dlg_y1 + int(round(30 * scale)))
-        best_gap = None
-        in_gap = False
-        g0 = 0
-        for dy, ne in enumerate(row_nonempty.tolist()):
-            sy = y + dy
-            if not ne:
-                if not in_gap:
-                    in_gap = True
-                    g0 = sy
-            elif in_gap:
-                a, b = g0, sy - 1
-                if (b - a + 1) >= min_gap and b >= s_lo and a <= s_hi:
-                    if best_gap is None or (b - a) > (best_gap[1] - best_gap[0]):
-                        best_gap = (a, b)
-                in_gap = False
+        best_gap = find_transparent_gap(
+            od, ev["pal"], y,
+            max(y + 8, dlg_y1 - int(round(160 * scale))),
+            min(y2 - 8, dlg_y1 + int(round(30 * scale))),
+            min_gap=min_gap,
+        )
         if best_gap is not None:
             hits.append({
                 "ev_id": ev["id"],
@@ -351,199 +381,120 @@ def find_ffprobe(explicit: Optional[str] = None) -> str:
     return "ffprobe"
 
 
-def find_mkvmerge(explicit: Optional[str] = None) -> Optional[str]:
+def _find_cli(names: Sequence[str], explicit: Optional[str] = None, extra_paths: Sequence[str | Path] = ()) -> Optional[str]:
     if explicit and Path(explicit).is_file():
         return explicit
-    found = shutil.which("mkvmerge")
-    if found:
-        return found
-    for p in (
+    for nm in names:
+        found = shutil.which(nm)
+        if found:
+            return found
+    for p in extra_paths:
+        if p and Path(p).is_file():
+            return str(p)
+    return None
+
+
+def _exe(name: str) -> str:
+    return f"{name}.exe" if os.name == "nt" else name
+
+
+def find_mkvmerge(explicit: Optional[str] = None) -> Optional[str]:
+    return _find_cli(("mkvmerge",), explicit, (
         r"C:\Program Files\MKVToolNix\mkvmerge.exe",
         r"C:\Program Files (x86)\MKVToolNix\mkvmerge.exe",
         "/opt/homebrew/bin/mkvmerge",
         "/usr/local/bin/mkvmerge",
         "/usr/bin/mkvmerge",
-    ):
-        if Path(p).is_file():
-            return p
-    return None
+    ))
 
 
 def find_mkvextract(explicit: Optional[str] = None) -> Optional[str]:
-    if explicit and Path(explicit).is_file():
-        return explicit
-    found = shutil.which("mkvextract")
-    if found:
-        return found
     mm = find_mkvmerge()
-    if mm:
-        sib = Path(mm).with_name("mkvextract.exe" if os.name == "nt" else "mkvextract")
-        if sib.is_file():
-            return str(sib)
-    for p in (
+    extra: List[str | Path] = [Path(mm).with_name(_exe("mkvextract"))] if mm else []
+    extra.extend((
         r"C:\Program Files\MKVToolNix\mkvextract.exe",
         r"C:\Program Files (x86)\MKVToolNix\mkvextract.exe",
         "/opt/homebrew/bin/mkvextract",
         "/usr/local/bin/mkvextract",
         "/usr/bin/mkvextract",
-    ):
-        if Path(p).is_file():
-            return p
-    return None
+    ))
+    return _find_cli(("mkvextract",), explicit, extra)
 
 
 def find_libpgs(explicit: Optional[str] = None) -> Optional[str]:
-    """Locate libpgs CLI (standalone binary, ~/.cargo/bin, or bundled inside installed proofpgs package)."""
-    if explicit and Path(explicit).is_file():
-        return explicit
-    found = shutil.which("libpgs")
-    if found:
-        return found
-    exe_name = "libpgs.exe" if os.name == "nt" else "libpgs"
-    extra: List[Path] = [
-        Path.home() / ".cargo/bin" / exe_name,
-        Path(sys.executable).parent / exe_name,
-    ]
+    exe_name = _exe("libpgs")
+    extra: List[str | Path] = [Path.home() / ".cargo/bin" / exe_name, Path(sys.executable).parent / exe_name]
     if os.name == "nt":
         local_app = os.environ.get("LOCALAPPDATA", "")
         if local_app:
             extra.append(Path(local_app) / "Programs/libpgs" / exe_name)
     else:
-        extra.extend([Path("/opt/homebrew/bin/libpgs"), Path("/usr/local/bin/libpgs")])
-    # Check bundled binary inside `proofpgs` package if installed via pip
+        extra.extend((Path("/opt/homebrew/bin/libpgs"), Path("/usr/local/bin/libpgs")))
     try:
         spec = importlib.util.find_spec("proofpgs")
         if spec and spec.origin:
-            pkg_dir = Path(spec.origin).parent
-            for p in pkg_dir.rglob(exe_name):
-                if p.is_file():
-                    extra.append(p)
+            extra.extend(p for p in Path(spec.origin).parent.rglob(exe_name) if p.is_file())
     except Exception:
         pass
-    for p in extra:
-        if p.is_file():
-            return str(p)
-    return None
+    return _find_cli(("libpgs",), explicit, extra)
 
 
 def find_seconv(explicit: Optional[str] = None) -> Optional[str]:
-    """Locate Subtitle Edit 5 CLI (`seconv` / `seconv.exe`) across Windows, macOS, and Linux."""
-    if explicit and Path(explicit).is_file():
-        return explicit
-    found = shutil.which("seconv")
-    if found:
-        return found
-    candidates: List[Path] = []
+    extra: List[str | Path] = []
     if os.name == "nt":
         local_app = os.environ.get("LOCALAPPDATA", "")
-        prog_files = os.environ.get("ProgramFiles", r"C:\Program Files")
-        prog_x86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
-        candidates.extend([
-            Path(prog_files) / "Subtitle Edit/seconv.exe",
-            Path(prog_x86) / "Subtitle Edit/seconv.exe",
-            Path(prog_files) / "SubtitleEdit/seconv.exe",
-        ])
+        pf = os.environ.get("ProgramFiles", r"C:\Program Files")
+        pf86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
+        extra.extend((
+            Path(pf) / "Subtitle Edit/seconv.exe",
+            Path(pf86) / "Subtitle Edit/seconv.exe",
+            Path(pf) / "SubtitleEdit/seconv.exe",
+        ))
         if local_app:
-            candidates.extend([
+            extra.extend((
                 Path(local_app) / "Programs/Subtitle Edit/seconv.exe",
                 Path(local_app) / "Subtitle Edit/seconv.exe",
                 Path(local_app) / "Microsoft/WinGet/Links/seconv.exe",
-            ])
+            ))
     elif sys.platform == "darwin":
-        candidates.extend([
+        extra.extend((
             Path("/Applications/Subtitle Edit.app/Contents/MacOS/seconv"),
             Path.home() / "Applications/Subtitle Edit.app/Contents/MacOS/seconv",
             Path("/opt/homebrew/bin/seconv"),
             Path("/usr/local/bin/seconv"),
-        ])
+        ))
     else:
-        candidates.extend([Path("/usr/local/bin/seconv"), Path("/usr/bin/seconv")])
-    for p in candidates:
-        if p.is_file():
-            return str(p)
-    return None
+        extra.extend((Path("/usr/local/bin/seconv"), Path("/usr/bin/seconv")))
+    return _find_cli(("seconv",), explicit, extra)
 
 
 def find_proofpgs(explicit: Optional[str] = None) -> Optional[str]:
-    """Locate ProofPGS CLI (`proofpgs` / `proofpgs.exe`) across PATH and active Python environment."""
-    if explicit and Path(explicit).is_file():
-        return explicit
-    found = shutil.which("proofpgs")
-    if found:
-        return found
-    exe_name = "proofpgs.exe" if os.name == "nt" else "proofpgs"
-    sib = Path(sys.executable).parent / exe_name
-    if sib.is_file():
-        return str(sib)
-    return None
+    return _find_cli(("proofpgs",), explicit, (Path(sys.executable).parent / _exe("proofpgs"),))
 
 
 def find_pgsrip(explicit: Optional[str] = None) -> Optional[str]:
-    """Locate pgsrip CLI (`pgsrip` / `pgsrip.exe`) across PATH and active Python environment."""
-    if explicit and Path(explicit).is_file():
-        return explicit
-    found = shutil.which("pgsrip")
-    if found:
-        return found
-    exe_name = "pgsrip.exe" if os.name == "nt" else "pgsrip"
-    sib = Path(sys.executable).parent / exe_name
-    if sib.is_file():
-        return str(sib)
-    return None
+    return _find_cli(("pgsrip",), explicit, (Path(sys.executable).parent / _exe("pgsrip"),))
 
 
 def find_alass(explicit: Optional[str] = None) -> Optional[str]:
-    """Locate alass CLI (`alass` / `alass-cli`) across PATH, Cargo, Scoop, and Homebrew."""
-    if explicit and Path(explicit).is_file():
-        return explicit
-    for nm in ("alass", "alass-cli"):
-        found = shutil.which(nm)
-        if found:
-            return found
-    names = ("alass.exe", "alass-cli.exe") if os.name == "nt" else ("alass", "alass-cli")
     dirs = [Path(sys.executable).parent, Path.home() / ".cargo/bin", Path("/opt/homebrew/bin"), Path("/usr/local/bin")]
-    if os.name == "nt":
-        up = os.environ.get("USERPROFILE", "")
-        if up:
-            dirs.append(Path(up) / "scoop/shims")
-    for d in dirs:
-        for nm in names:
-            p = d / nm
-            if p.is_file():
-                return str(p)
-    return None
+    if os.name == "nt" and os.environ.get("USERPROFILE"):
+        dirs.append(Path(os.environ["USERPROFILE"]) / "scoop/shims")
+    extra = [d / _exe(nm) for d in dirs for nm in ("alass", "alass-cli")]
+    return _find_cli(("alass", "alass-cli"), explicit, extra)
 
 
 def find_ffsubsync(explicit: Optional[str] = None) -> Optional[str]:
-    """Locate ffsubsync CLI across PATH and active Python environment."""
-    if explicit and Path(explicit).is_file():
-        return explicit
-    found = shutil.which("ffsubsync")
-    if found:
-        return found
-    exe_name = "ffsubsync.exe" if os.name == "nt" else "ffsubsync"
-    sib = Path(sys.executable).parent / exe_name
-    if sib.is_file():
-        return str(sib)
-    return None
+    return _find_cli(("ffsubsync",), explicit, (Path(sys.executable).parent / _exe("ffsubsync"),))
 
 
 def find_ass2bdnxml(explicit: Optional[str] = None) -> Optional[str]:
-    """Locate ass2bdnxml CLI across PATH, active Python environment, and Homebrew."""
-    if explicit and Path(explicit).is_file():
-        return explicit
-    found = shutil.which("ass2bdnxml")
-    if found:
-        return found
-    exe_name = "ass2bdnxml.exe" if os.name == "nt" else "ass2bdnxml"
-    for p in (
+    exe_name = _exe("ass2bdnxml")
+    return _find_cli(("ass2bdnxml",), explicit, (
         Path(sys.executable).parent / exe_name,
         Path("/opt/homebrew/bin") / exe_name,
         Path("/usr/local/bin") / exe_name,
-    ):
-        if p.is_file():
-            return str(p)
-    return None
+    ))
 
 
 def find_super_pkg() -> Optional[str]:
@@ -596,6 +547,55 @@ def fmt_tc(sec: Optional[float]) -> str:
     m = int((sec % 3600) // 60)
     s = sec % 60
     return f"{'-' if neg else ''}{h:02d}:{m:02d}:{s:06.3f}"
+
+
+def sec_to_srt_tc(sec: float) -> str:
+    ms = max(0, int(round(sec * 1000.0)))
+    h, ms = divmod(ms, 3600000)
+    m, ms = divmod(ms, 60000)
+    s, ms = divmod(ms, 1000)
+    return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
+
+
+def read_ref_metadata(ref_path: Optional[str | Path], explicit_origin: Optional[str] = None) -> Tuple[str, str]:
+    """Read `<ref>.meta.json` produced by `extract-ref` to return `(ref_origin, ref_lang)`."""
+    ref_origin, ref_lang = "unknown", "und"
+    if ref_path is not None:
+        rp = Path(ref_path)
+        mp = rp.with_name(rp.name + ".meta.json")
+        if mp.is_file():
+            try:
+                md = json.loads(mp.read_text(encoding="utf-8-sig"))
+                ref_origin = str(md.get("ref_origin") or "text")
+                ref_lang = str(md.get("lang") or "und")
+            except Exception:
+                ref_origin = "text"
+        else:
+            ref_origin = "text"
+    if explicit_origin:
+        ref_origin = explicit_origin.strip().lower()
+    return ref_origin, ref_lang
+
+
+def build_review_rules(ref_origin: str, source_audio_lang: str, has_forced: bool) -> List[str]:
+    rules: List[str] = []
+    if ref_origin == "pgs_ocr":
+        rules.append(
+            "WARNING: `ref_text` was produced by PGS OCR (`ref_origin='pgs_ocr'`) and may contain OCR typos "
+            "(e.g. I/l, rn/m, 0/O). Never overwrite clean target-subtitle text based solely on ref OCR typos; "
+            "verify via direct audio if unsure."
+        )
+    if normalize_lang_code(source_audio_lang) == "zh":
+        rules.append(
+            f"ORIGINAL AUDIO IS CHINESE (`{source_audio_lang}`): Spoken Chinese is the ground truth, not English localization. "
+            "Only fix typos/punctuation/timing; never back-translate English over faithful spoken Chinese."
+        )
+    if has_forced:
+        rules.append(
+            "Rows marked `forced_overlap: true` / `FORCED` occur during non-primary-language speech. "
+            "Never back-translate localized `ref_text` over faithful native speech; mark conflicts `disputed` for direct audio check."
+        )
+    return rules
 
 
 def parse_tc_or_sec(val: str) -> float:
@@ -1420,6 +1420,172 @@ def recommend_media_tracks(v_streams: Sequence[dict], a_streams: Sequence[dict],
     }
 
 
+def probe_media_streams(video: str | Path, timeout: Optional[int] = None) -> dict:
+    """Run ffprobe once and return structured video/audio/subtitle stream lists + recommendations."""
+    ffprobe_bin = find_ffprobe()
+    r = subprocess.run(
+        [ffprobe_bin, "-v", "warning", "-print_format", "json", "-show_format", "-show_streams", str(video)],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", check=True, timeout=timeout,
+    )
+    info = json.loads(r.stdout)
+    v_streams, a_streams, s_streams = [], [], []
+    for s in info.get("streams", []):
+        ct = s.get("codec_type")
+        tags = s.get("tags", {})
+        disp = s.get("disposition", {})
+        if ct == "video":
+            if disp.get("attached_pic"):
+                continue
+            v_streams.append({
+                "index": s["index"], "codec": s.get("codec_name"),
+                "w": s.get("width"), "h": s.get("height"),
+                "pix_fmt": s.get("pix_fmt"), "r_fps": s.get("r_frame_rate"),
+                "avg_fps": s.get("avg_frame_rate"),
+                "color_transfer": s.get("color_transfer", ""),
+                "color_primaries": s.get("color_primaries", ""),
+                "side_data": [d.get("side_data_type") for d in s.get("side_data_list", [])],
+            })
+        elif ct == "audio":
+            a_streams.append({
+                "index": s["index"], "codec": s.get("codec_name", ""),
+                "profile": s.get("profile"), "ch": int(s.get("channels") or 2),
+                "layout": str(s.get("channel_layout") or "").lower(),
+                "bitrate": s.get("bit_rate"),
+                "lang": tags.get("language", ""), "title": tags.get("title", ""),
+                "default": bool(disp.get("default")), "visual_impaired": bool(disp.get("visual_impaired")),
+            })
+        elif ct == "subtitle":
+            s_streams.append({
+                "index": s["index"], "codec": s.get("codec_name", ""),
+                "lang": tags.get("language", ""), "title": tags.get("title", ""),
+                "default": bool(disp.get("default")), "forced": bool(disp.get("forced")),
+                "hearing_impaired": bool(disp.get("hearing_impaired")),
+            })
+    return {
+        "info": info,
+        "stderr": r.stderr,
+        "duration_sec": round(float(info.get("format", {}).get("duration", 0)), 3),
+        "video": v_streams,
+        "audio": a_streams,
+        "subtitle": s_streams,
+        "recommendations": recommend_media_tracks(v_streams, a_streams, s_streams),
+    }
+
+
+def audio_filter_candidates(ch: int, layout: str, center_only: bool = True) -> List[str]:
+    """Only attempt FC center-channel isolation when ch >= 3 and layout actually includes FC."""
+    if center_only and ch >= 3 and (layout.lower() not in _CENTERLESS_LAYOUTS):
+        return ["pan=mono|c0=FC,highpass=f=300,lowpass=f=3400", "highpass=f=300,lowpass=f=3400"]
+    return ["highpass=f=300,lowpass=f=3400"]
+
+
+def detect_speech_onset(
+    video: str | Path,
+    t_target: float,
+    audio_idx: int,
+    af_cands: Sequence[str],
+    sr: int = 16000,
+    timeout: Optional[int] = 15,
+) -> Tuple[Optional[float], Optional[str]]:
+    """Measure speech onset timestamp near `t_target` via 10ms speech-band RMS with non-silent fallback."""
+    t0 = max(0.0, t_target - 2.0)
+    ffmpeg_bin = find_ffmpeg(need_libass=False)
+    wav = None
+    used_af = None
+    for af in af_cands:
+        proc = subprocess.run(
+            [
+                ffmpeg_bin, "-v", "error", "-ss", f"{t0:.3f}", "-t", "4.500",
+                "-i", str(video), "-map", f"0:a:{audio_idx}", "-af", af,
+                "-ac", "1", "-ar", str(sr), "-f", "f32le", "pipe:1",
+            ],
+            capture_output=True, timeout=timeout,
+        )
+        if proc.returncode == 0 and len(proc.stdout) >= 1280:
+            w_try = np.frombuffer(proc.stdout, dtype=np.float32)
+            if len(w_try) >= 320 and float(np.max(np.abs(w_try))) > 1e-4:
+                wav = w_try
+                used_af = af
+                break
+    if wav is None:
+        return None, None
+    hop = sr // 100
+    n_fr = len(wav) // hop
+    rms = np.sqrt(np.mean(wav[: n_fr * hop].reshape(n_fr, hop) ** 2, axis=1) + 1e-12)
+    i0 = max(0, int((t_target - 0.6 - t0) * 100))
+    i1 = min(n_fr, int((t_target + 1.2 - t0) * 100))
+    seg = rms[i0:i1]
+    if len(seg) < 5:
+        return None, used_af
+    noise = float(np.percentile(rms, 15))
+    peak = float(np.max(seg))
+    thr = max(noise * 3.0, noise + 0.12 * (peak - noise))
+    above = np.flatnonzero(seg >= thr)
+    if not len(above):
+        return None, used_af
+    return t0 + (i0 + int(above[0])) * 0.01, used_af
+
+
+def build_retime_timeline(retime_cfg: Optional[dict]):
+    """Build a `Timeline` or `PiecewiseTimeline` from plan `retime` config (returns None if identity/absent)."""
+    if not retime_cfg:
+        return None
+    from fractions import Fraction
+    from sync_core.timeline import PiecewiseTimeline, Timeline
+    if retime_cfg.get("segments"):
+        return PiecewiseTimeline(retime_cfg["segments"])
+    sc_raw = retime_cfg.get("scale", 1)
+    sc = Fraction(str(sc_raw).strip()) if sc_raw is not None else Fraction(1, 1)
+    off_ms = float(retime_cfg.get("offset_ms", 0.0))
+    if sc == 1 and abs(off_ms) < 1e-9:
+        return None
+    return Timeline(sc, Fraction(str(off_ms)) / 1000)
+
+
+def group_bottom_dialogues(
+    pgs: "FastPgs",
+    box_cfg: dict,
+    strip_regions: Sequence[dict] = (),
+    strip_event_ids: Sequence[int] = (),
+    fallback_all_objs: bool = False,
+) -> List[dict]:
+    """Deduplicate consecutive PGS events sharing identical bottom dialogue pixels within 150ms."""
+    ch = pgs.canvas[1]
+    strip_id_set = {int(x) for x in strip_event_ids}
+    merged: List[dict] = []
+    for ev in pgs.events:
+        if ev["id"] in strip_id_set:
+            continue
+        st = ev["start"] / 90000.0
+        en = (ev["end"] if ev["end"] is not None else ev["start"]) / 90000.0
+        if strip_regions:
+            keep = [(r, od) for r, od in ev["objs"] if not matches_strip_region(st, *obj_bbox(r, od), strip_regions)]
+            bot_objs, _ = partition_event_objs({"start": ev["start"], "objs": keep}, box_cfg, canvas_h=ch)
+        else:
+            bot_objs, _ = partition_event_objs(ev, box_cfg, canvas_h=ch)
+        use_objs = bot_objs if (bot_objs or not fallback_all_objs) else ev["objs"]
+        if not use_objs:
+            continue
+        ph = bottom_pixel_hash(use_objs, ev["pal"])
+        if merged and merged[-1]["pix_hash"] == ph and (st - merged[-1]["end"]) <= 0.15:
+            merged[-1]["end"] = max(merged[-1]["end"], en)
+            merged[-1]["ev_ids"].append(ev["id"])
+        else:
+            merged.append({
+                "dlg_id": len(merged) + 1,
+                "first_ev_id": ev["id"],
+                "ev_ids": [ev["id"]],
+                "set_id": ev.get("set_id"),
+                "start_tick": ev["start"],
+                "start": st,
+                "end": en,
+                "pix_hash": ph,
+                "bot_objs": use_objs,
+                "pal": ev["pal"],
+            })
+    return merged
+
+
 _STRIP_REGION_KEYS = ("t_min", "t_max", "x_min", "x_max", "y_min", "y_max", "y2_min", "y2_max")
 
 
@@ -1539,6 +1705,42 @@ def remap_pal_to_spec(pal: Dict[int, Tuple[int, int, int, int]], mode: str = "sp
     return out
 
 
+def spec_ass_style_params(cw: int = 1920, ch: int = 1080) -> Tuple[str, str, str, int, int]:
+    """Return proportionally scaled `(fs_zh_s, fs_en_s, bord_s, mx, my)` for the 方正粗圆_GBK spec."""
+    sy, sx = ch / 1080.0, cw / 1920.0
+    return fmt_num(75.0 * sy), fmt_num(50.0 * sy), fmt_num(2.0 * sy), int(round(10.0 * sx)), int(round(10.0 * sy))
+
+
+def spec_ass_style_line(cw: int = 1920, ch: int = 1080) -> str:
+    fs_zh_s, _, bord_s, mx, my = spec_ass_style_params(cw, ch)
+    return (
+        f"Style: {STYLE_NAME},方正粗圆_GBK,{fs_zh_s},&H00E4E4E8,&H000000FF,&H00000000,&H00000000,"
+        f"0,0,0,0,100,100,0,0,1,{bord_s},{bord_s},2,{mx},{mx},{my},1"
+    )
+
+
+def build_spec_ass_header(cw: int = 1920, ch: int = 1080) -> List[str]:
+    """Canonical `[Script Info]` + `[V4+ Styles]` + `[Events]` header with `YCbCr Matrix: None`."""
+    return [
+        "[Script Info]",
+        "ScriptType: v4.00+",
+        f"PlayResX: {cw}",
+        f"PlayResY: {ch}",
+        "WrapStyle: 0",
+        "ScaledBorderAndShadow: yes",
+        "YCbCr Matrix: None",
+        "",
+        "[V4+ Styles]",
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
+        "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
+        "Alignment, MarginL, MarginR, MarginV, Encoding",
+        spec_ass_style_line(cw, ch),
+        "",
+        "[Events]",
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+    ]
+
+
 # ------------------ libass batch renderer & 128-entry PGS quantizer ------------------
 def batch_render_spec_lines(
     items: Sequence[dict],
@@ -1557,36 +1759,8 @@ def batch_render_spec_lines(
     wd.mkdir(parents=True, exist_ok=True)
     fdir = font_dir or find_default_font_dir()
     cw, ch = canvas
-    sy = ch / 1080.0
-    sx = cw / 1920.0
-    fs_zh = round(75 * sy, 2)
-    fs_en = round(50 * sy, 2)
-    fs_zh_s = str(int(fs_zh)) if fs_zh == int(fs_zh) else f"{fs_zh:.2f}"
-    fs_en_s = str(int(fs_en)) if fs_en == int(fs_en) else f"{fs_en:.2f}"
-    bord = round(2 * sy, 2)
-    bord_s = str(int(bord)) if bord == int(bord) else f"{bord:.2f}"
-    mx = int(round(10 * sx))
-    my = int(round(10 * sy))
-
-    header_lines = [
-        "[Script Info]",
-        "ScriptType: v4.00+",
-        f"PlayResX: {cw}",
-        f"PlayResY: {ch}",
-        "WrapStyle: 0",
-        "ScaledBorderAndShadow: yes",
-        "YCbCr Matrix: None",
-        "",
-        "[V4+ Styles]",
-        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
-        "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
-        "Alignment, MarginL, MarginR, MarginV, Encoding",
-        f"Style: 统一对白,方正粗圆_GBK,{fs_zh_s},&H00E4E4E8,&H000000FF,&H00000000,&H00000000,"
-        f"0,0,0,0,100,100,0,0,1,{bord_s},{bord_s},2,{mx},{mx},{my},1",
-        "",
-        "[Events]",
-        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
-    ]
+    _, fs_en_s, _, _, _ = spec_ass_style_params(cw, ch)
+    header_lines = build_spec_ass_header(cw, ch)
 
     fd = escape_ffmpeg_filter_path(fdir)
     ffmpeg_bin = find_ffmpeg(need_libass=True)
@@ -2290,28 +2464,19 @@ def strict_validate_sup(path: str | Path) -> dict:
     except Exception as exc:
         errors.append(str(exc))
 
-    # Cross-check with bundled `sync_core.formats.pgs.PgsDocument` (or legacy ~/.agents/skills/subtitle-sync)
+    # Cross-check with bundled `sync_core.formats.pgs.PgsDocument`
     pgs_doc_checked = False
-    sync_roots = [
-        Path(__file__).resolve().parent,
-        Path.home() / ".agents/skills/subtitle-sync/scripts",
-    ]
-    for root in sync_roots:
-        if (root / "sync_core/formats/pgs.py").is_file():
-            try:
-                if str(root) not in sys.path:
-                    sys.path.insert(0, str(root))
-                from sync_core.formats.pgs import PgsDocument  # type: ignore
+    try:
+        from sync_core.formats.pgs import PgsDocument
 
-                doc = PgsDocument(Path(path))
-                pgs_doc_checked = True
-                errors.extend(doc.metadata.get("errors", []))
-                wraps = max(wraps, int(doc.metadata.get("wraps", 0)))
-                if doc.metadata.get("unknown_ends", 0):
-                    errors.append(f"PgsDocument unknown_ends={doc.metadata['unknown_ends']}")
-            except Exception as exc:
-                errors.append(f"PgsDocument cross-check error: {exc}")
-            break
+        doc = PgsDocument(Path(path))
+        pgs_doc_checked = True
+        errors.extend(doc.metadata.get("errors", []))
+        wraps = max(wraps, int(doc.metadata.get("wraps", 0)))
+        if doc.metadata.get("unknown_ends", 0):
+            errors.append(f"PgsDocument unknown_ends={doc.metadata['unknown_ends']}")
+    except Exception as exc:
+        errors.append(f"PgsDocument cross-check error: {exc}")
 
     return {
         "display_sets": total_sets,
@@ -3138,14 +3303,71 @@ def _group_det_boxes_into_lines(det_res: Sequence[Any]) -> Tuple[List[str], List
 
 def compute_sup_ocr_cache_key(sup_path: str | Path, box_cfg: Optional[dict] = None) -> str:
     """Compute a deterministic cache key for local RapidOCR results on a .sup file."""
-    p = Path(sup_path)
-    h = hashlib.sha256()
-    with p.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(1 << 20), b""):
-            h.update(chunk)
     box_norm = {k: int(box_cfg[k]) for k in ("y_min", "y2_min", "y2_max", "h_max") if box_cfg and k in box_cfg}
+    h = hashlib.sha256(sha256_file(sup_path).encode("ascii"))
     h.update(json.dumps(box_norm, sort_keys=True).encode("utf-8"))
     return h.hexdigest()[:24]
+
+
+def _batch_ocr_rgba_items(
+    rgba_items: Sequence[np.ndarray],
+    fallback_det_thr: Optional[float] = None,
+    det_pad: int = 16,
+) -> Dict[int, List[Tuple[str, float]]]:
+    """Run fast alpha-band line projection + batched RapidOCR with automatic DBNet fallback."""
+    ocr = _init_rapidocr()
+    has_batch_rec = hasattr(ocr, "text_recognizer")
+    all_crops: List[np.ndarray] = []
+    crop_owners: List[int] = []
+    need_det: set = set()
+
+    for i, rgba in enumerate(rgba_items):
+        crops, nd = _extract_rgba_line_crops(rgba)
+        if nd or not crops:
+            need_det.add(i)
+        else:
+            for c in crops:
+                all_crops.append(c)
+                crop_owners.append(i)
+
+    per_item: Dict[int, List[Tuple[str, float]]] = {}
+    if all_crops:
+        if has_batch_rec:
+            batch_out, _ = ocr.text_recognizer(all_crops)
+            for owner_i, rec_pair in zip(crop_owners, batch_out or []):
+                txt = str(rec_pair[0] or "").strip()
+                sc = float(rec_pair[1]) if len(rec_pair) > 1 else 0.0
+                if txt:
+                    per_item.setdefault(owner_i, []).append((txt, sc))
+        else:
+            for owner_i, crop in zip(crop_owners, all_crops):
+                r, _ = ocr(crop, use_det=False, use_cls=False, use_rec=True)
+                if r and isinstance(r[0], (list, tuple)) and len(r[0]) >= 2 and str(r[0][0]).strip():
+                    per_item.setdefault(owner_i, []).append((str(r[0][0]).strip(), float(r[0][1])))
+
+    if fallback_det_thr is not None:
+        for i in range(len(rgba_items)):
+            if i in need_det:
+                continue
+            entries = per_item.get(i, [])
+            if not entries or min(sc for _, sc in entries) < fallback_det_thr:
+                need_det.add(i)
+
+    for i in sorted(need_det):
+        rgba = rgba_items[i]
+        h, w, _ = rgba.shape
+        bg = Image.new("RGB", (w + det_pad * 2, h + det_pad * 2), (20, 24, 30))
+        im_r = Image.fromarray(rgba, "RGBA")
+        bg.paste(im_r, (det_pad, det_pad), im_r)
+        det_res, _ = ocr(np.array(bg)[:, :, ::-1], use_det=True, use_cls=False)
+        d_lines, d_scores = _group_det_boxes_into_lines(det_res)
+        if d_lines:
+            old_entries = per_item.get(i, [])
+            old_min = min((sc for _, sc in old_entries), default=-1.0)
+            new_min = min(d_scores) if d_scores else 0.0
+            if (not old_entries) or new_min >= old_min:
+                per_item[i] = list(zip(d_lines, d_scores))
+    return per_item
 
 
 def ocr_pgs_bottom_dialogues(
@@ -3156,11 +3378,7 @@ def ocr_pgs_bottom_dialogues(
     cache_path: Optional[str | Path] = None,
     cache_key: Optional[str] = None,
 ) -> Dict[int, dict]:
-    """Run local 0-token RapidOCR over pixel-hash-deduped PGS bottom dialogues using
-    alpha-band projection + batched `text_recognizer` (~67ms/dialogue) with automatic
-    per-line DBNet detection fallback on tricky/low-confidence bitmaps and optional JSON caching.
-    Returns {dlg_id: {ocr_zh, ocr_en, ocr_text, ocr_min_conf, ocr_avg_conf, low_ocr_conf}}.
-    """
+    """Run local 0-token RapidOCR over pixel-hash-deduped PGS bottom dialogues with optional JSON cache."""
     if not merged_dlgs:
         return {}
 
@@ -3195,65 +3413,11 @@ def ocr_pgs_bottom_dialogues(
     if not todo_dlgs:
         return out
 
-    ocr = _init_rapidocr()
-    has_batch_rec = hasattr(ocr, "text_recognizer")
-
-    all_crops: List[np.ndarray] = []
-    crop_owners: List[int] = []  # index into todo_dlgs
-    dlg_full_rgba: Dict[int, np.ndarray] = {}
-    need_det_indices: set = set()
+    rgba_list = [np.array(render_objs_rgba(d["bot_objs"], d["pal"])[0]) for d in todo_dlgs]
+    per_dlg_lines = _batch_ocr_rgba_items(rgba_list, fallback_det_thr=fallback_det_thr, det_pad=16)
 
     for i, d in enumerate(todo_dlgs):
-        im_rgba, _ = render_objs_rgba(d["bot_objs"], d["pal"])
-        rgba = np.array(im_rgba)
-        dlg_full_rgba[i] = rgba
-        crops, need_det = _extract_rgba_line_crops(rgba)
-        if need_det or not crops:
-            need_det_indices.add(i)
-        else:
-            for c in crops:
-                all_crops.append(c)
-                crop_owners.append(i)
-
-    per_dlg_lines: Dict[int, List[Tuple[str, float]]] = {}
-    if all_crops:
-        if has_batch_rec:
-            batch_out, _ = ocr.text_recognizer(all_crops)
-            for owner_i, rec_pair in zip(crop_owners, batch_out or []):
-                txt = str(rec_pair[0] or "").strip()
-                sc = float(rec_pair[1]) if len(rec_pair) > 1 else 0.0
-                per_dlg_lines.setdefault(owner_i, []).append((txt, sc))
-        else:
-            for owner_i, crop in zip(crop_owners, all_crops):
-                r, _ = ocr(crop, use_det=False, use_cls=False, use_rec=True)
-                if r and isinstance(r[0], (list, tuple)) and len(r[0]) >= 2:
-                    per_dlg_lines.setdefault(owner_i, []).append((str(r[0][0]).strip(), float(r[0][1])))
-
-    # Queue DBNet fallback ONLY for bitmaps that failed band projection or scored very low
-    for i in range(len(todo_dlgs)):
-        if i in need_det_indices:
-            continue
         entries = per_dlg_lines.get(i, [])
-        if not entries or all(not t for t, _ in entries) or min(sc for _, sc in entries) < fallback_det_thr:
-            need_det_indices.add(i)
-
-    for i in sorted(need_det_indices):
-        rgba = dlg_full_rgba[i]
-        h, w, _ = rgba.shape
-        bg = Image.new("RGB", (w + 32, h + 32), (20, 24, 30))
-        im_r = Image.fromarray(rgba, "RGBA")
-        bg.paste(im_r, (16, 16), im_r)
-        det_res, _ = ocr(np.array(bg)[:, :, ::-1], use_det=True, use_cls=False)
-        d_lines, d_scores = _group_det_boxes_into_lines(det_res)
-        if d_lines:
-            old_entries = per_dlg_lines.get(i, [])
-            old_min = min((sc for _, sc in old_entries), default=-1.0) if old_entries else -1.0
-            new_min = min(d_scores) if d_scores else 0.0
-            if (not old_entries) or new_min >= old_min:
-                per_dlg_lines[i] = list(zip(d_lines, d_scores))
-
-    for i, d in enumerate(todo_dlgs):
-        entries = [(t, sc) for t, sc in per_dlg_lines.get(i, []) if t]
         lines = [t for t, _ in entries]
         scores = [sc for _, sc in entries]
         zh_s, en_s, comb_s = _split_ocr_lines_zh_en(lines)
@@ -3319,37 +3483,8 @@ def classify_nonbot_samples(
     ocr_used = False
     if use_ocr and find_rapidocr():
         try:
-            ocr = _init_rapidocr()
-            has_batch_rec = hasattr(ocr, "text_recognizer")
-            crops: List[np.ndarray] = []
-            owners: List[int] = []
-            need_det: List[Tuple[int, np.ndarray]] = []
-            for i, s in enumerate(nonbot_samples):
-                im_rgba, _ = render_objs_rgba(s["objs"], s["pal"])
-                rgba = np.array(im_rgba)
-                cs, nd = _extract_rgba_line_crops(rgba)
-                if nd or not cs:
-                    need_det.append((i, rgba))
-                else:
-                    for c in cs:
-                        crops.append(c)
-                        owners.append(i)
-            per_s: Dict[int, List[Tuple[str, float]]] = {}
-            if crops and has_batch_rec:
-                bout, _ = ocr.text_recognizer(crops)
-                for oi, pair in zip(owners, bout or []):
-                    t = str(pair[0] or "").strip()
-                    sc = float(pair[1]) if len(pair) > 1 else 0.0
-                    if t:
-                        per_s.setdefault(oi, []).append((t, sc))
-            for i, rgba in need_det:
-                h, w, _ = rgba.shape
-                bg = Image.new("RGB", (w + 24, h + 24), (20, 24, 30))
-                bg.paste(Image.fromarray(rgba, "RGBA"), (12, 12), Image.fromarray(rgba, "RGBA"))
-                dres, _ = ocr(np.array(bg)[:, :, ::-1], use_det=True, use_cls=False)
-                dl, ds = _group_det_boxes_into_lines(dres)
-                if dl:
-                    per_s[i] = list(zip(dl, ds))
+            rgba_list = [np.array(render_objs_rgba(s["objs"], s["pal"])[0]) for s in nonbot_samples]
+            per_s = _batch_ocr_rgba_items(rgba_list, fallback_det_thr=None, det_pad=12)
             for i, entries in per_s.items():
                 txt = " / ".join(t for t, _ in entries if t)
                 mc = min((sc for _, sc in entries), default=0.0)
@@ -3466,36 +3601,15 @@ def classify_nonbot_samples(
 
 
 def ocr_sup_to_srt(sup_path: str | Path, out_srt: str | Path, box_cfg: Optional[dict] = None) -> int:
-    """OCR a standalone PGS .sup file directly to .srt via local RapidOCR (0-token fallback when seconv/pgsrip absent)."""
+    """OCR a standalone PGS .sup file directly to .srt via local RapidOCR."""
     pgs = FastPgs(sup_path)
-    cw, ch = pgs.canvas
     if box_cfg is None:
         cal = calibrate_dialogue_box(pgs)
         box_cfg = {k: cal[k] for k in DEFAULT_DIALOGUE_BOX.keys() if k in cal}
-    merged = []
-    for idx, ev in enumerate(pgs.events):
-        st = ev["start"] / 90000.0
-        en = (ev["end"] if ev["end"] is not None else (ev["start"] + 180000)) / 90000.0
-        bot_objs, _ = partition_event_objs(ev, box_cfg, canvas_h=ch)
-        use_objs = bot_objs if bot_objs else ev["objs"]
-        if not use_objs:
-            continue
-        ph = bottom_pixel_hash(use_objs, ev["pal"])
-        if merged and merged[-1]["pix_hash"] == ph and (st - merged[-1]["end"]) <= 0.15:
-            merged[-1]["end"] = max(merged[-1]["end"], en)
-        else:
-            merged.append({
-                "dlg_id": len(merged) + 1, "start": st, "end": max(en, st + 0.2),
-                "pix_hash": ph, "bot_objs": use_objs, "pal": ev["pal"],
-            })
+    merged = group_bottom_dialogues(pgs, box_cfg, fallback_all_objs=True)
+    for d in merged:
+        d["end"] = max(d["end"], d["start"] + 0.2)
     ocr_map = ocr_pgs_bottom_dialogues(merged)
-
-    def _srt_tc(sec: float) -> str:
-        ms = max(0, int(round(sec * 1000.0)))
-        h, ms = divmod(ms, 3600000)
-        m, ms = divmod(ms, 60000)
-        s, ms = divmod(ms, 1000)
-        return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
 
     blocks: List[str] = []
     cid = 0
@@ -3505,7 +3619,7 @@ def ocr_sup_to_srt(sup_path: str | Path, out_srt: str | Path, box_cfg: Optional[
         if not lines:
             continue
         cid += 1
-        blocks.append(f"{cid}\n{_srt_tc(d['start'])} --> {_srt_tc(d['end'])}\n" + "\n".join(lines) + "\n")
+        blocks.append(f"{cid}\n{sec_to_srt_tc(d['start'])} --> {sec_to_srt_tc(d['end'])}\n" + "\n".join(lines) + "\n")
     out_p = Path(out_srt)
     out_p.parent.mkdir(parents=True, exist_ok=True)
     out_p.write_text("\n".join(blocks), encoding="utf-8")
@@ -4111,6 +4225,14 @@ def write_compact_tsv_batches(
         if batch_splits:
             tsv_lines.append("# SPLITS=" + json.dumps(batch_splits[:10], ensure_ascii=False, separators=(",", ":")))
         eff_rules = list(review_rules or [])
+        if is_path_a:
+            eff_rules.append(
+                "SUP_OCR INPUT: ZH & SUB_EN come from local RapidOCR of bitmaps (NOT raw text). "
+                "NEVER propose edits purely for obvious OCR artifacts: speaker dashes misread as '一'/'－', "
+                "ellipses misread as '·'/'··'/'····', minor 1-2 char EN OCR slips ('litle'/'Wel...'/'jus...'), "
+                "or blank ZH on LOW_OCR rows (proof-sheet visually inspects blank/low-OCR bitmaps automatically). "
+                "ONLY flag real semantic mistranslations, omissions, HK/TW phrasing, term inconsistencies, or genuine typos."
+            )
         eff_rules.append("Keep short dual-speaker edits on 1 ZH + 1 EN line ('- A  - B'); avoid \\n in both zh and en (causes 4-line stack).")
         tsv_lines.append("# RULES=" + " | ".join(eff_rules))
         tsv_lines.append(
@@ -4144,8 +4266,20 @@ def write_compact_tsv_batches(
             zh_s = re.sub(r"[\t\r\n]+", " ", zh_s).strip()
             sub_en = re.sub(r"[\t\r\n]+", " ", sub_en).strip()
 
-            # Omit redundant sub_en when identical to ref (or already 0-token auto-fixed)
-            if not sub_en or r.get("auto_fixed") or (ref_s and _norm_en_cmp(sub_en) == _norm_en_cmp(ref_s)):
+            # Omit redundant sub_en when matching ref (or minor 1-2 char RapidOCR slip on Path A)
+            n_sub = _norm_en_cmp(sub_en) if sub_en else ""
+            n_ref = _norm_en_cmp(ref_s) if ref_s else ""
+            en_matches = bool(
+                not sub_en
+                or r.get("auto_fixed")
+                or (n_ref and n_sub == n_ref)
+                or (
+                    is_path_a
+                    and min(len(n_sub), len(n_ref)) >= 5
+                    and difflib.SequenceMatcher(None, n_sub, n_ref).ratio() >= 0.90
+                )
+            )
+            if en_matches:
                 tsv_lines.append(f"{ridx}\t{fl_s}\t{ref_s}\t{zh_s}")
             else:
                 tsv_lines.append(f"{ridx}\t{fl_s}\t{ref_s}\t{zh_s}\t{sub_en}")

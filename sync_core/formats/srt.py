@@ -18,8 +18,6 @@ class SrtDocument:
     def __init__(self,path,encoding=None):
         self.source=TextSource(path,encoding);self.path=self.source.path;self.events=[];self.spans=[]
         text=self.source.text
-        # Block boundaries preserve byte content, indices, blank lines and timing-line settings.
-        blocks=list(re.finditer(r'(?s)(?:\A|(?<=\n)\r?\n)(.*?)(?=\r?\n[ \t]*\r?\n|\Z)',text))
         timing=list(LINE.finditer(text))
         if not timing:raise SyncError('No valid SRT timing lines')
         indexed_headers=list(re.finditer(r'(?m)^\s*\d+[ \t]*\r?\n[^\r\n]*-->[^\r\n]*',text))

@@ -18,12 +18,10 @@ import argparse
 import bisect
 import csv
 import json
-import os
 import shutil
 import subprocess
 import sys
 sys.dont_write_bytecode = True
-import tempfile
 from collections import defaultdict
 from fractions import Fraction
 from pathlib import Path
@@ -35,29 +33,32 @@ from pgs_core import (
     EXIT_ENV_ERROR,
     EXIT_OK,
     FastPgs,
-    bottom_pixel_hash,
+    audio_filter_candidates,
     calibrate_dialogue_box,
     compute_sup_ocr_cache_key,
+    detect_speech_onset,
     emit_agent_json,
     ensure_utf8_console,
     fail_agent,
+    find_alass,
     find_ffmpeg,
-    find_ffprobe,
+    find_ffsubsync,
     find_rapidocr,
     fmt_tc,
+    group_bottom_dialogues,
     ocr_pgs_bottom_dialogues,
-    partition_event_objs,
-    recommend_media_tracks,
+    probe_media_streams,
+    sec_to_srt_tc,
 )
 
 import numpy as np
-from sync_core.anchors import Anchor, coverage as anchor_coverage, exact_text_matches, load_csv, normalize as norm_anchor_text, visible as visible_anchor_text
-from sync_core.fitting import fit, metrics, propose_piecewise_segments
+from sync_core.anchors import Anchor, coverage as anchor_coverage, load_csv, normalize as norm_anchor_text, visible as visible_anchor_text
+from sync_core.fitting import propose_piecewise_segments
 from sync_core.formats import read as read_sub_doc
-from sync_core.media import discover_reference, inspect_video
+from sync_core.media import inspect_video
 from sync_core.pipeline import run as run_sync_pipeline
 from sync_core.textio import sha_file
-from sync_core.timeline import PiecewiseTimeline, SyncError, Timeline, rational
+from sync_core.timeline import PiecewiseTimeline, SyncError, Timeline
 from sync_core.validation import ass_render, compatibility_container, decode_pgs
 
 
@@ -70,82 +71,6 @@ STANDARD_FPS_SCALES = [
     ("1001/960", Fraction(1001, 960)),
     ("960/1001", Fraction(960, 1001)),
 ]
-
-
-def find_alass(explicit: Optional[str] = None) -> Optional[str]:
-    if explicit and Path(explicit).is_file():
-        return explicit
-    for name in ("alass", "alass-cli"):
-        found = shutil.which(name)
-        if found:
-            return found
-    exe_names = ("alass.exe", "alass-cli.exe") if os.name == "nt" else ("alass", "alass-cli")
-    dirs = [Path(sys.executable).parent, Path.home() / ".cargo/bin", Path("/opt/homebrew/bin"), Path("/usr/local/bin")]
-    if os.name == "nt":
-        up = os.environ.get("USERPROFILE", "")
-        if up:
-            dirs.append(Path(up) / "scoop/shims")
-    for d in dirs:
-        for nm in exe_names:
-            p = d / nm
-            if p.is_file():
-                return str(p)
-    return None
-
-
-def find_ffsubsync(explicit: Optional[str] = None) -> Optional[str]:
-    if explicit and Path(explicit).is_file():
-        return explicit
-    found = shutil.which("ffsubsync")
-    if found:
-        return found
-    exe = "ffsubsync.exe" if os.name == "nt" else "ffsubsync"
-    sib = Path(sys.executable).parent / exe
-    if sib.is_file():
-        return str(sib)
-    return None
-
-
-def _make_pipeline_ns(
-    mode: str,
-    subtitle: str,
-    out_dir: str,
-    video: Optional[str] = None,
-    reference: Optional[str] = None,
-    anchors: Optional[str] = None,
-    track_id: Optional[int] = None,
-    encoding: Optional[str] = None,
-    reference_encoding: Optional[str] = None,
-    source_fps: Optional[str] = None,
-    target_fps: Optional[str] = None,
-    standard_scale: Optional[List[str]] = None,
-    scale: Optional[str] = None,
-    offset_ms: Optional[str] = None,
-    segment_review: Optional[str] = None,
-    compat_container: bool = False,
-    skip_video_hash: bool = True,
-    skip_render: bool = False,
-) -> argparse.Namespace:
-    return argparse.Namespace(
-        mode=mode,
-        subtitle=subtitle,
-        video=video,
-        reference=reference,
-        out_dir=out_dir,
-        encoding=encoding,
-        reference_encoding=reference_encoding,
-        anchors=anchors,
-        track_id=track_id,
-        source_fps=source_fps,
-        target_fps=target_fps,
-        standard_scale=standard_scale or [],
-        scale=scale,
-        offset_ms=offset_ms,
-        segment_review=segment_review,
-        compat_container=compat_container,
-        skip_video_hash=skip_video_hash,
-        skip_render=skip_render,
-    )
 
 
 def _classify_diagnosis(res: dict) -> Tuple[str, List[str]]:
@@ -183,107 +108,41 @@ def _classify_diagnosis(res: dict) -> Tuple[str, List[str]]:
     return status, [reason or "Inspect validation.json in out_dir."]
 
 
-_CENTERLESS_LAYOUTS = {"mono", "stereo", "2.1", "quad", "4.0"}
-
-
-def _probe_audio_streams(video: Path) -> List[dict]:
-    try:
-        r = subprocess.run(
-            [find_ffprobe(), "-v", "error", "-show_streams", "-of", "json", str(video)],
-            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20,
-        )
-        info = json.loads(r.stdout)
-        a_streams = []
-        for s in info.get("streams", []):
-            if s.get("codec_type") == "audio":
-                tags = s.get("tags", {})
-                disp = s.get("disposition", {})
-                a_streams.append({
-                    "index": s["index"], "codec": s.get("codec_name", ""),
-                    "ch": int(s.get("channels") or 2),
-                    "layout": str(s.get("channel_layout") or "").lower(),
-                    "lang": tags.get("language", ""),
-                    "title": tags.get("title", ""), "default": bool(disp.get("default")),
-                    "visual_impaired": bool(disp.get("visual_impaired")),
-                })
-        return a_streams
-    except Exception:
-        return []
-
-
 def _auto_audio_ordinal(video: Path) -> Tuple[int, str, int, str]:
-    """Return (0-based audio ordinal, lang, channels, channel_layout) preferring the original non-commentary audio stream."""
-    a_streams = _probe_audio_streams(video)
-    if a_streams:
-        rec = recommend_media_tracks([], a_streams, [])
-        idx = int(rec["recommended_audio_index"])
-        a = a_streams[idx] if 0 <= idx < len(a_streams) else a_streams[0]
-        return idx, str(rec.get("source_audio_lang") or "und"), int(a.get("ch") or 2), str(a.get("layout") or "")
+    """Return `(0-based audio ordinal, lang, channels, layout)` preferring the original non-commentary stream."""
+    try:
+        pr = probe_media_streams(video, timeout=20)
+        a_streams = pr["audio"]
+        if a_streams:
+            rec = pr["recommendations"]
+            idx = int(rec["recommended_audio_index"])
+            a = a_streams[idx] if 0 <= idx < len(a_streams) else a_streams[0]
+            return idx, str(rec.get("source_audio_lang") or "und"), int(a.get("ch") or 2), str(a.get("layout") or "")
+    except Exception:
+        pass
     return 0, "und", 2, ""
 
 
-def _audio_filter_candidates(ch: int, layout: str) -> List[str]:
-    """Only attempt FC center-channel extraction when ch >= 3 and layout actually includes a center channel."""
-    if ch >= 3 and (layout not in _CENTERLESS_LAYOUTS):
-        return ["pan=mono|c0=FC,highpass=f=300,lowpass=f=3400", "highpass=f=300,lowpass=f=3400"]
-    return ["highpass=f=300,lowpass=f=3400"]
-
-
 def _quick_onset_crosscheck(video: Path, anchors: List[Anchor], max_samples: int = 8) -> Optional[dict]:
-    """Cross-check small global shifts against center-channel speech onset to distinguish true drift
-    from reference-subtitle pre-roll (e.g., Disney+/Netflix SRT leading speech by ~120-200ms).
-    """
+    """Cross-check small global shifts against speech onset to distinguish true drift from reference pre-roll."""
     if not anchors or not video.is_file():
         return None
-    ffmpeg_bin = find_ffmpeg(need_libass=False)
     audio_idx, audio_lang, audio_ch, audio_layout = _auto_audio_ordinal(video)
-    af_cands = _audio_filter_candidates(audio_ch, audio_layout)
+    af_cands = audio_filter_candidates(audio_ch, audio_layout)
     idxs = np.linspace(0, len(anchors) - 1, min(max_samples, len(anchors)), dtype=int)
-    sr = 16000
     s_diffs: List[float] = []
     r_diffs: List[float] = []
     samples = []
     used_af_last = af_cands[-1]
     for i in idxs:
         a = anchors[int(i)]
-        st = float(a.source)
-        rt = float(a.target)
-        t0 = max(0.0, st - 2.0)
+        st, rt = float(a.source), float(a.target)
         try:
-            wav = None
-            for af in af_cands:
-                proc = subprocess.run(
-                    [
-                        ffmpeg_bin, "-v", "error", "-ss", f"{t0:.3f}", "-t", "4.5",
-                        "-i", str(video), "-map", f"0:a:{audio_idx}",
-                        "-af", af,
-                        "-ac", "1", "-ar", str(sr), "-f", "f32le", "pipe:1",
-                    ],
-                    capture_output=True, timeout=15,
-                )
-                if proc.returncode == 0 and len(proc.stdout) >= 1280:
-                    w_try = np.frombuffer(proc.stdout, dtype=np.float32)
-                    if len(w_try) >= 320 and float(np.max(np.abs(w_try))) > 1e-4:
-                        wav = w_try
-                        used_af_last = af
-                        break
-            if wav is None:
+            onset_t, used_af = detect_speech_onset(video, st, audio_idx, af_cands, timeout=15)
+            if onset_t is None:
                 continue
-            hop = 160
-            n_fr = len(wav) // hop
-            rms = np.sqrt(np.mean(wav[: n_fr * hop].reshape(n_fr, hop) ** 2, axis=1) + 1e-12)
-            i0 = max(0, int((st - 0.6 - t0) * 100))
-            i1 = min(n_fr, int((st + 1.2 - t0) * 100))
-            seg = rms[i0:i1]
-            if len(seg) < 5:
-                continue
-            noise = float(np.percentile(rms, 15))
-            peak = float(np.max(seg))
-            thr = max(noise * 3.0, noise + 0.12 * (peak - noise))
-            above = np.flatnonzero(seg >= thr)
-            if not len(above):
-                continue
-            onset_t = t0 + (i0 + int(above[0])) * 0.01
+            if used_af:
+                used_af_last = used_af
             sd = round((st - onset_t) * 1000.0, 1)
             rd = round((rt - onset_t) * 1000.0, 1)
             s_diffs.append(sd)
@@ -347,32 +206,9 @@ def _ocr_auto_anchors_for_sup(
         src_by_ticks = {int(round(float(ev.start) * 90000.0)): ev for ev in src_doc.events}
 
         pgs = FastPgs(sup_path)
-        ch = pgs.canvas[1]
         cal = calibrate_dialogue_box(pgs)
         box_cfg = {k: cal[k] for k in DEFAULT_DIALOGUE_BOX.keys() if k in cal}
-
-        merged: List[dict] = []
-        for ev in pgs.events:
-            st = ev["start"] / 90000.0
-            en = (ev["end"] if ev["end"] is not None else ev["start"]) / 90000.0
-            bot_objs, _ = partition_event_objs(ev, box_cfg, canvas_h=ch)
-            if not bot_objs:
-                continue
-            ph = bottom_pixel_hash(bot_objs, ev["pal"])
-            if merged and merged[-1]["pix_hash"] == ph and (st - merged[-1]["end"]) <= 0.15:
-                merged[-1]["end"] = max(merged[-1]["end"], en)
-            else:
-                merged.append({
-                    "dlg_id": len(merged) + 1,
-                    "first_ev_id": ev["id"],
-                    "set_id": ev.get("set_id"),
-                    "start_tick": ev["start"],
-                    "start": st,
-                    "end": en,
-                    "pix_hash": ph,
-                    "bot_objs": bot_objs,
-                    "pal": ev["pal"],
-                })
+        merged = group_bottom_dialogues(pgs, box_cfg)
 
         if len(merged) < 6:
             info["reason"] = f"too_few_bottom_dialogues({len(merged)})"
@@ -523,7 +359,7 @@ def cmd_diagnose(args: argparse.Namespace) -> None:
         if auto_csv is not None:
             eff_anchors = str(auto_csv)
 
-    ns = _make_pipeline_ns(
+    res = run_sync_pipeline(
         mode="analyze",
         subtitle=args.subtitle,
         out_dir=str(out_dir),
@@ -537,7 +373,6 @@ def cmd_diagnose(args: argparse.Namespace) -> None:
         target_fps=args.target_fps,
         skip_video_hash=True,
     )
-    res = run_sync_pipeline(ns)
     cls, next_actions = _classify_diagnosis(res)
 
     fit_info = res.get("fit") or {}
@@ -721,7 +556,7 @@ def cmd_sync(args: argparse.Namespace) -> None:
         )
         if auto_csv is not None:
             eff_anchors = str(auto_csv)
-    ns = _make_pipeline_ns(
+    res = run_sync_pipeline(
         mode=mode,
         subtitle=str(src_p),
         out_dir=str(out_dir),
@@ -740,7 +575,6 @@ def cmd_sync(args: argparse.Namespace) -> None:
         skip_video_hash=args.skip_video_hash,
         skip_render=args.skip_render,
     )
-    res = run_sync_pipeline(ns)
     cand = res.get("candidate")
     final_out = cand
     if res.get("status") == "PASS" and cand and args.out:
@@ -773,15 +607,6 @@ def cmd_sync(args: argparse.Namespace) -> None:
 
 
 # ------------------ Audio-sync helpers (alass / ffsubsync / pure-Python VAD) ------------------
-def _sec_to_srt_tc(sec: float) -> str:
-    ms_tot = max(0, int(round(sec * 1000.0)))
-    h = ms_tot // 3600000
-    m = (ms_tot % 3600000) // 60000
-    s = (ms_tot % 60000) // 1000
-    ms = ms_tot % 1000
-    return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
-
-
 def _write_surrogate_srt(doc, srt_path: Path) -> List[Tuple[str, Fraction, Fraction]]:
     rows = []
     lines = []
@@ -789,7 +614,7 @@ def _write_surrogate_srt(doc, srt_path: Path) -> List[Tuple[str, Fraction, Fract
         st = ev.start
         en = ev.end if (ev.end is not None and ev.end > st) else (st + Fraction(2, 1))
         rows.append((ev.id, st, en))
-        lines.append(f"{idx}\n{_sec_to_srt_tc(float(st))} --> {_sec_to_srt_tc(float(en))}\nE{ev.id}\n")
+        lines.append(f"{idx}\n{sec_to_srt_tc(float(st))} --> {sec_to_srt_tc(float(en))}\nE{ev.id}\n")
     srt_path.write_text("\n".join(lines), encoding="utf-8")
     return rows
 
@@ -870,11 +695,14 @@ def _pure_python_vad_sync(video: Path, doc, audio_index: int = 0, max_shift_sec:
     and run FFT cross-correlation across standard FPS ratios against subtitle activity mask.
     """
     ffmpeg_bin = find_ffmpeg(need_libass=False)
-    a_streams = _probe_audio_streams(video)
+    try:
+        a_streams = probe_media_streams(video, timeout=20)["audio"]
+    except Exception:
+        a_streams = []
     a_meta = a_streams[audio_index] if 0 <= audio_index < len(a_streams) else {}
     ch = int(a_meta.get("ch") or 2)
     layout = str(a_meta.get("layout") or "")
-    af_cands = _audio_filter_candidates(ch, layout)
+    af_cands = audio_filter_candidates(ch, layout)
 
     # Try center channel only when ch >= 3 (with amplitude check); fall back to mono mix
     sr = 4000

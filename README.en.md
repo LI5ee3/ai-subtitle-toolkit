@@ -48,7 +48,7 @@
 
 <br>
 
-Powered by **24 deterministic Python modules**, the macro orchestrator `sub_pipeline.py` collapses what used to take ~18 manual agent turns into a **4–5 turn, zero-glue-code workflow**:
+Powered by **22 deterministic Python modules**, the macro orchestrator `sub_pipeline.py` collapses what used to take ~18 manual agent turns into a **4–5 turn, zero-glue-code workflow**:
 
 - **Path A · `SUP / PGS` Bitmaps**: Binary-lossless hybrid patching for Blu-ray / Remux PGS (`pgs_core` + `pgs_patch` + `pgs_fx_check`), supporting targeted line edits, full bottom-dialogue retypesetting (`all_bottom_dialogue`), palette recoloring, and region stripping.
 - **Path B · `ASS / SSA / SRT` Text**: Unifies dialogue styles, auto-merges split bilingual events, strips fansub marquees/credits while protecting karaoke, vector drawings, and positioned signs (`ass_unify`), and optionally compiles straight to Blu-ray `.sup` via `sub_to_sup`.

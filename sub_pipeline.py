@@ -16,7 +16,6 @@ tiered audio --strict-audio, 5-gate validation, and FX 0-pixel diff):
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import subprocess
 import sys
@@ -28,22 +27,14 @@ from typing import Any, Dict, List, Optional, Tuple
 from pgs_core import (
     EXIT_BLOCKED,
     EXIT_ENV_ERROR,
-    EXIT_OK,
     emit_agent_json,
     ensure_utf8_console,
     fail_agent,
+    sha256_file,
     win_long_path,
 )
 
 TOOLKIT_DIR = Path(__file__).resolve().parent
-
-
-def _sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with Path(win_long_path(path)).open("rb") as fh:
-        for chunk in iter(lambda: fh.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
 
 
 def _run_tool(script: str, args: List[str]) -> Tuple[int, dict, str]:
@@ -656,7 +647,7 @@ def cmd_finalize(args: argparse.Namespace) -> None:
             "path_type": path_type,
             "deliverable": str(out_p),
             "size_bytes": Path(win_long_path(out_p)).stat().st_size,
-            "sha256": _sha256_file(out_p),
+            "sha256": sha256_file(out_p),
             "plan": str(plan_p),
             "build_plan": build_plan_res,
             "check_plan_status": cp_res.get("status"),
@@ -730,7 +721,7 @@ def cmd_finalize(args: argparse.Namespace) -> None:
             "deliverable": str(out_p),
             "ass_intermediate": str(ass_out) if want_sup else None,
             "size_bytes": Path(win_long_path(out_p)).stat().st_size,
-            "sha256": _sha256_file(out_p),
+            "sha256": sha256_file(out_p),
             "plan": str(plan_p),
             "ass_stats": au_res.get("stats"),
             "libass_verify": au_res.get("libass_verify"),

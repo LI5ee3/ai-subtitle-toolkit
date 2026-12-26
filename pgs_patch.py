@@ -36,22 +36,22 @@ from pgs_core import (
     bottom_pixel_hash,
     build_pcs,
     build_pds,
+    build_retime_timeline,
     check_win_path_length,
     emit_agent_json,
     emit_clear_ds,
     emit_epoch_start_ds,
     ensure_utf8_console,
     fail_agent,
-    find_default_font_dir,
     find_ffprobe,
     find_flattened_mixed_events,
     find_mkvmerge,
     fmt_tc,
+    group_bottom_dialogues,
     isolate_mixed_palette_and_patch_bottom,
     item_requires_audio,
     load_ui_font,
     make_seg,
-    matches_dialogue_box,
     matches_strip_region,
     nonbot_pixel_hash,
     obj_bbox,
@@ -74,35 +74,11 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 
-def parse_scale(val) -> fractions.Fraction:
-    if val is None:
-        return fractions.Fraction(1, 1)
-    if isinstance(val, (int, float)):
-        return fractions.Fraction(str(val))
-    return fractions.Fraction(str(val).strip())
-
-
-def apply_retime_bytes(raw_bytes: bytes, scale: fractions.Fraction, offset_ms: float, segments: Optional[Sequence[dict]] = None) -> bytes:
-    """Losslessly rewrite PTS/DTS headers of a valid PGS byte stream (affine OR verified piecewise segments)."""
-    if segments:
-        from sync_core.timeline import PiecewiseTimeline
-        pw = PiecewiseTimeline(segments)
-        out = bytearray()
-        p = 0
-        n = len(raw_bytes)
-        while p + 13 <= n:
-            if raw_bytes[p : p + 2] != b"PG":
-                raise ValueError(f"Bad PG magic at {p} during piecewise retime")
-            pts, dts, st, sl = struct.unpack_from(">IIBH", raw_bytes, p + 2)
-            pl = raw_bytes[p + 13 : p + 13 + sl]
-            p += 13 + sl
-            new_pts = pw.quantize(fractions.Fraction(pts, 90000), 90000, maximum=0xFFFFFFFF)
-            new_dts = 0 if dts == 0 else pw.quantize(fractions.Fraction(dts, 90000), 90000, maximum=0xFFFFFFFF)
-            out += make_seg(new_pts, new_dts, st, pl)
-        return bytes(out)
-    if scale == 1 and abs(offset_ms) < 1e-9:
+def apply_retime_bytes(raw_bytes: bytes, retime_cfg: Optional[dict]) -> bytes:
+    """Losslessly rewrite PTS/DTS headers of a valid PGS stream (affine or verified piecewise)."""
+    tl = build_retime_timeline(retime_cfg)
+    if tl is None:
         return raw_bytes
-    offset_ticks = offset_ms * 90.0
     out = bytearray()
     p = 0
     n = len(raw_bytes)
@@ -112,12 +88,8 @@ def apply_retime_bytes(raw_bytes: bytes, scale: fractions.Fraction, offset_ms: f
         pts, dts, st, sl = struct.unpack_from(">IIBH", raw_bytes, p + 2)
         pl = raw_bytes[p + 13 : p + 13 + sl]
         p += 13 + sl
-        new_pts = int(round(pts * float(scale) + offset_ticks))
-        new_dts = 0 if dts == 0 else int(round(dts * float(scale) + offset_ticks))
-        if new_pts < 0 or new_dts < 0:
-            raise ValueError(f"Retime produced negative timestamp: pts={new_pts}, dts={new_dts}")
-        if new_pts > 0xFFFFFFFF or new_dts > 0xFFFFFFFF:
-            raise ValueError(f"Retime overflowed uint32: pts={new_pts}, dts={new_dts}")
+        new_pts = tl.quantize(fractions.Fraction(pts, 90000), 90000, maximum=0xFFFFFFFF)
+        new_dts = 0 if dts == 0 else tl.quantize(fractions.Fraction(dts, 90000), 90000, maximum=0xFFFFFFFF)
         out += make_seg(new_pts, new_dts, st, pl)
     return bytes(out)
 
@@ -130,10 +102,8 @@ def load_plan(plan_path: Optional[str | Path]) -> dict:
 
 def _normalize_retypeset_mode(plan: dict) -> str:
     raw = str(plan.get("retypeset_mode", "edits_only") or "edits_only").strip().lower()
-    if raw in ("", "edits_only", "keep_original"):
-        return "edits_only"
-    if raw == "all_bottom_dialogue":
-        return "all_bottom_dialogue"
+    if raw in ("edits_only", "all_bottom_dialogue"):
+        return raw
     raise ValueError(f"Unsupported retypeset_mode: {raw!r} (expected 'edits_only' or 'all_bottom_dialogue')")
 
 
@@ -273,8 +243,44 @@ def in_any_range(t: float, ranges: Sequence[Sequence[float]]) -> bool:
 PENDING_AUDIO_STATES = {"pending_user_audio", "audio_unavailable", "unverified", "pending"}
 
 
-def _needs_audio_evidence(item: dict, is_insert: bool = False) -> bool:
-    return item_requires_audio(item, is_insert=is_insert)
+def _resolve_edit_target(
+    idx: int,
+    ed: dict,
+    bot_groups: Sequence[dict],
+    ev_id_to_pts: Dict[int, float],
+    ref_by_id: Dict[int, dict],
+    used_gids: Dict[int, int],
+) -> Tuple[Optional[dict], Optional[float], Optional[dict]]:
+    """Resolve one edit item to its unique bottom-dialogue group. Returns `(group, dt_ms, err_dict)`."""
+    win_sec = float(ed.get("match_window_sec", 2.0))
+    if ed.get("sup_event_id") is not None:
+        eid = int(ed["sup_event_id"])
+        if eid not in ev_id_to_pts:
+            return None, None, {"error_code": "BAD_SUP_EVENT_ID", "edit_idx": idx, "sup_event_id": eid}
+        t_target, t_end = ev_id_to_pts[eid], ev_id_to_pts[eid] + 0.5
+    elif ed.get("ref_id") is not None:
+        rid = int(ed["ref_id"])
+        if rid not in ref_by_id:
+            return None, None, {"error_code": "BAD_REF_ID", "edit_idx": idx, "ref_id": rid, "hint": "Pass --ref or check ref_id"}
+        t_target, t_end = ref_by_id[rid]["start"], ref_by_id[rid]["end"]
+    elif ed.get("start_sec") is not None:
+        t_target = parse_tc_or_sec(str(ed["start_sec"]))
+        t_end = t_target + 0.5
+    else:
+        return None, None, {"error_code": "MISSING_TARGET", "edit_idx": idx}
+
+    cands = [g for g in bot_groups if g["end_sec"] + 0.8 >= t_target and g["start_sec"] <= t_end + 0.8]
+    if not cands:
+        cands = [g for g in bot_groups if abs(g["start_sec"] - t_target) <= win_sec]
+    if not cands:
+        return None, None, {"error_code": "UNMATCHED_EDIT", "edit_idx": idx, "target_tc": fmt_tc(t_target), "zh": ed.get("zh", "")}
+    best = min(cands, key=lambda g: abs(g["start_sec"] - t_target))
+    dt_ms = round((t_target - best["start_sec"]) * 1000.0, 1)
+    if abs(dt_ms) > win_sec * 1000.0:
+        return None, None, {"error_code": "EDIT_MATCH_TOO_FAR", "edit_idx": idx, "dt_ms": dt_ms, "window_ms": win_sec * 1000}
+    if best["gid"] in used_gids:
+        return None, None, {"error_code": "EDIT_GROUP_COLLISION", "edit_idx": idx, "collides_with": used_gids[best["gid"]], "gid": best["gid"]}
+    return best, dt_ms, None
 
 
 def _resolve_clip_path(clip_val: Optional[str], plan_path: Optional[Path]) -> Optional[Path]:
@@ -342,7 +348,7 @@ def enforce_audio_verification(
             })
             continue
 
-        if _needs_audio_evidence(it, is_insert=is_ins):
+        if item_requires_audio(it, is_insert=is_ins):
             counts["unmarked_disputed"] += 1
             missing_evidence.append({
                 "kind": kind, "index": idx, "loc": str(loc),
@@ -438,79 +444,41 @@ def run_check_plan(
         if wp_warn:
             warnings.append(wp_warn)
 
-    # 2. Build bottom dialogue pixel-hash groups (mirrors build logic: filter strip_regions/strip_event_ids first!)
+    # 2. Build bottom dialogue pixel-hash groups (mirrors build: filters strip_regions/strip_event_ids first)
     strip_regions = plan.get("strip_regions", [])
-    strip_event_ids = {int(x) for x in plan.get("strip_event_ids", [])}
-    bot_groups = []
-    for ev in pgs.events:
-        if ev["id"] in strip_event_ids:
-            continue
-        st = ev["start"] / 90000.0
-        en = (ev["end"] if ev["end"] is not None else ev["start"]) / 90000.0
-        keep_objs = [(r, od) for r, od in ev["objs"] if not matches_strip_region(st, *obj_bbox(r, od), strip_regions)]
-        bot_objs, _ = partition_event_objs({"start": ev["start"], "objs": keep_objs}, box_cfg, canvas_h=ch)
-        if not bot_objs:
-            continue
-        ph = bottom_pixel_hash(bot_objs, ev["pal"])
-        if bot_groups and bot_groups[-1]["pix_hash"] == ph and (st - bot_groups[-1]["end_sec"]) <= 0.15:
-            bot_groups[-1]["end_sec"] = max(bot_groups[-1]["end_sec"], en)
-        else:
-            bot_groups.append({"gid": len(bot_groups), "start_sec": st, "end_sec": en, "pix_hash": ph})
+    strip_event_ids = [int(x) for x in plan.get("strip_event_ids", [])]
+    bot_groups = [
+        {"gid": i, "start_sec": d["start"], "end_sec": d["end"], "pix_hash": d["pix_hash"]}
+        for i, d in enumerate(group_bottom_dialogues(pgs, box_cfg, strip_regions=strip_regions, strip_event_ids=strip_event_ids))
+    ]
+
+    def _warn_four_line(kind_s: str, idx_i: int, item: dict) -> None:
+        zh_s, en_s = str(item.get("zh") or ""), str(item.get("en") or "")
+        if ("\n" in zh_s or "\\N" in zh_s) and ("\n" in en_s or "\\N" in en_s):
+            w = {
+                "code": "FOUR_LINE_STACK_RISK",
+                "kind": kind_s,
+                "index": idx_i,
+                "zh": zh_s[:60],
+                "en": en_s[:60],
+                "action": "Keep short dual-speaker lines on 1 ZH + 1 EN line ('- A  - B') to avoid 4-line (~248px) vertical stacks.",
+            }
+            if kind_s == "edit":
+                w["sup_event_id"] = item.get("sup_event_id")
+            warnings.append(w)
 
     # 3. Validate all edits resolve cleanly with zero collisions
     used_gids: Dict[int, int] = {}
     resolved_edits = []
     for idx, ed in enumerate(edits):
-        win_sec = float(ed.get("match_window_sec", 2.0))
-        if ed.get("sup_event_id") is not None:
-            eid = int(ed["sup_event_id"])
-            if eid not in ev_id_to_pts:
-                errors.append({"error_code": "BAD_SUP_EVENT_ID", "edit_idx": idx, "sup_event_id": eid})
-                continue
-            t_target = ev_id_to_pts[eid]
-            t_end = t_target + 0.5
-        elif ed.get("ref_id") is not None:
-            rid = int(ed["ref_id"])
-            if rid not in ref_by_id:
-                errors.append({"error_code": "BAD_REF_ID", "edit_idx": idx, "ref_id": rid, "hint": "Pass --ref or check ref_id"})
-                continue
-            t_target = ref_by_id[rid]["start"]
-            t_end = ref_by_id[rid]["end"]
-        elif ed.get("start_sec") is not None:
-            t_target = parse_tc_or_sec(str(ed["start_sec"]))
-            t_end = t_target + 0.5
-        else:
-            errors.append({"error_code": "MISSING_TARGET", "edit_idx": idx})
+        best, dt_ms, err = _resolve_edit_target(idx, ed, bot_groups, ev_id_to_pts, ref_by_id, used_gids)
+        if err is not None:
+            errors.append(err)
             continue
-
-        cands = [g for g in bot_groups if g["end_sec"] + 0.8 >= t_target and g["start_sec"] <= t_end + 0.8]
-        if not cands:
-            cands = [g for g in bot_groups if abs(g["start_sec"] - t_target) <= win_sec]
-        if not cands:
-            errors.append({"error_code": "UNMATCHED_EDIT", "edit_idx": idx, "target_tc": fmt_tc(t_target), "zh": ed.get("zh", "")})
-            continue
-        best = min(cands, key=lambda g: abs(g["start_sec"] - t_target))
-        dt_ms = round((t_target - best["start_sec"]) * 1000.0, 1)
-        if abs(dt_ms) > win_sec * 1000.0:
-            errors.append({"error_code": "EDIT_MATCH_TOO_FAR", "edit_idx": idx, "dt_ms": dt_ms, "window_ms": win_sec * 1000})
-            continue
-        if best["gid"] in used_gids:
-            errors.append({"error_code": "EDIT_GROUP_COLLISION", "edit_idx": idx, "collides_with": used_gids[best["gid"]], "gid": best["gid"]})
-            continue
+        assert best is not None and dt_ms is not None
         used_gids[best["gid"]] = idx
         resolved_edits.append({"edit_idx": idx, "gid": best["gid"], "sup_start": round(best["start_sec"], 3), "dt_ms": dt_ms})
-        zh_s = str(ed.get("zh") or "")
-        en_s = str(ed.get("en") or "")
-        if ("\n" in zh_s or "\\N" in zh_s) and ("\n" in en_s or "\\N" in en_s):
-            warnings.append({
-                "code": "FOUR_LINE_STACK_RISK",
-                "kind": "edit",
-                "index": idx,
-                "sup_event_id": ed.get("sup_event_id"),
-                "zh": zh_s[:60],
-                "en": en_s[:60],
-                "action": "Short dual-speaker lines should stay on 1 ZH + 1 EN line (e.g. '- A  - B') to avoid 4-line (~248px) vertical stacks exceeding bottom dialogue box.",
-            })
+        _warn_four_line("edit", idx, ed)
 
     # 4. Validate inserts (valid span + overlap warning against existing dialogue)
     ins_spans = []
@@ -532,17 +500,7 @@ def run_check_plan(
                 "insert_tc": f"{fmt_tc(st)}..{fmt_tc(en)}",
                 "existing_start_tc": fmt_tc(overlaps[0]["start_sec"]),
             })
-        zh_i = str(ins.get("zh") or "")
-        en_i = str(ins.get("en") or "")
-        if ("\n" in zh_i or "\\N" in zh_i) and ("\n" in en_i or "\\N" in en_i):
-            warnings.append({
-                "code": "FOUR_LINE_STACK_RISK",
-                "kind": "insert",
-                "index": idx,
-                "zh": zh_i[:60],
-                "en": en_i[:60],
-                "action": "Short dual-speaker inserts should stay on 1 ZH + 1 EN line (e.g. '- A  - B') to avoid 4-line vertical stacks.",
-            })
+        _warn_four_line("insert", idx, ins)
         ins_spans.append((st, en, idx))
     ins_spans.sort()
     for a, b in zip(ins_spans, ins_spans[1:]):
@@ -735,39 +693,16 @@ def run_build(
         last_di = g["dis"][-1]
         g["end_sec"] = ds_parsed[last_di + 1]["pts_sec"] if last_di + 1 < len(ds_parsed) else g["last_sec"] + 1.0
 
-    # 4. Resolve each edit to its exact bot_group (zero collisions allowed!)
+    # 4. Resolve each edit to its exact bot_group (zero collisions allowed)
     di_to_edit: Dict[int, Tuple[int, dict]] = {}
     edit_audit_log = []
     used_gids: Dict[int, int] = {}
 
     for idx, ed in enumerate(edits):
-        win_sec = float(ed.get("match_window_sec", 2.0))
-        if ed.get("sup_event_id") is not None:
-            t_target = ev_id_to_pts[int(ed["sup_event_id"])]
-            t_end = t_target + 0.5
-        elif ed.get("ref_id") is not None:
-            rid = int(ed["ref_id"])
-            if rid not in ref_by_id:
-                raise KeyError(f"Edit #{idx}: ref_id={rid} not found (did you pass --ref?)")
-            t_target = ref_by_id[rid]["start"]
-            t_end = ref_by_id[rid]["end"]
-        elif ed.get("start_sec") is not None:
-            t_target = parse_tc_or_sec(ed["start_sec"])
-            t_end = t_target + 0.5
-        else:
-            raise ValueError(f"Edit #{idx} must specify one of sup_event_id, ref_id, or start_sec")
-
-        cands = [g for g in bot_groups if g["end_sec"] + 0.8 >= t_target and g["start_sec"] <= t_end + 0.8]
-        if not cands:
-            cands = [g for g in bot_groups if abs(g["start_sec"] - t_target) <= win_sec]
-        if not cands:
-            raise RuntimeError(f"Edit #{idx} (target={fmt_tc(t_target)}) matched NO bottom dialogue!")
-        best = min(cands, key=lambda g: abs(g["start_sec"] - t_target))
-        dt_ms = round((t_target - best["start_sec"]) * 1000.0, 1)
-        if abs(dt_ms) > win_sec * 1000.0:
-            raise RuntimeError(f"Edit #{idx} matched too far: dt={dt_ms}ms > {win_sec * 1000:.0f}ms")
-        if best["gid"] in used_gids:
-            raise RuntimeError(f"Edit #{idx} collided on bot_group gid={best['gid']} with edit #{used_gids[best['gid']]}")
+        best, dt_ms, err = _resolve_edit_target(idx, ed, bot_groups, ev_id_to_pts, ref_by_id, used_gids)
+        if err is not None:
+            raise RuntimeError(f"Edit #{idx} failed ({err['error_code']}): {err}")
+        assert best is not None and dt_ms is not None
         used_gids[best["gid"]] = idx
         for di in best["dis"]:
             di_to_edit[di] = (idx, ed)
@@ -1034,12 +969,7 @@ def run_build(
 
     flush_inserts_up_to(None)
 
-    final_bytes = bytes(out_bytes)
-    if retime_cfg:
-        segs = retime_cfg.get("segments")
-        sc = parse_scale(retime_cfg.get("scale", 1))
-        off_ms = float(retime_cfg.get("offset_ms", 0.0))
-        final_bytes = apply_retime_bytes(final_bytes, sc, off_ms, segments=segs)
+    final_bytes = apply_retime_bytes(bytes(out_bytes), retime_cfg)
 
     out_path_warn = check_win_path_length(out_sup)
     Path(win_long_path(out_sup)).write_bytes(final_bytes)
@@ -1164,17 +1094,12 @@ def run_validate(
 
     # Drift check on 25 distributed retained bottom dialogues (union-bbox aware, excludes stripped regions/events)
     strip_event_ids = {int(x) for x in plan.get("strip_event_ids", [])}
-    pw_tl = None
-    if retime_cfg and retime_cfg.get("segments"):
-        from sync_core.timeline import PiecewiseTimeline
-        pw_tl = PiecewiseTimeline(retime_cfg["segments"])
-    sc = float(parse_scale(retime_cfg.get("scale", 1))) if retime_cfg else 1.0
-    off_s = float(retime_cfg.get("offset_ms", 0.0)) / 1000.0 if retime_cfg else 0.0
+    retime_tl = build_retime_timeline(retime_cfg)
 
     def _map_retime_sec(t_orig: float) -> float:
-        if pw_tl is not None:
-            return float(pw_tl.exact(fractions.Fraction(t_orig).limit_denominator(90000)))
-        return t_orig * sc + off_s
+        if retime_tl is None:
+            return t_orig
+        return float(retime_tl.exact(fractions.Fraction(t_orig).limit_denominator(90000)))
 
     orig_starts = []
     for ev in pgs_orig.events:

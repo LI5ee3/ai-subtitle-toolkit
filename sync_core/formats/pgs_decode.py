@@ -1,9 +1,6 @@
-"""PGS state/RLE implementation extracted from playback-verified core; no exports, fixed paths or process globals.
-Source provenance is in references/history-audit.md. Renderer creates previews only.
-"""
+"""PGS state/RLE decoder and preview renderer."""
 import struct,hashlib
 from collections import Counter
-from pathlib import Path
 import numpy as np
 from PIL import Image
 NAMES={0x14:'PDS',0x15:'ODS',0x16:'PCS',0x17:'WDS',0x80:'END'}

@@ -127,7 +127,7 @@
   <!-- Bottom Legend Bar -->
   <rect x="36" y="462" width="1128" height="38" rx="10" fill="#0D1424" stroke="#1E293B"/>
   <circle cx="58" cy="481" r="5.5" fill="#38BDF8"/>
-  <text x="72" y="485.5" font-family="'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="12" fill="#CBD5E1">确定性 0-Token Python 引擎（24 个模块 / ~15.5k 行）</text>
+  <text x="72" y="485.5" font-family="'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="12" fill="#CBD5E1">确定性 0-Token Python 引擎（22 个模块 / ~15k 行）</text>
   <circle cx="540" cy="481" r="5.5" fill="#FBBF24"/>
   <text x="554" y="485.5" font-family="'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="12" fill="#CBD5E1">极简 AI 推理与多模态定稿层</text>
   <circle cx="888" cy="481" r="5.5" fill="#34D399"/>

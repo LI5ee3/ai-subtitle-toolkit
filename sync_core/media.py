@@ -1,37 +1,21 @@
-import json,os,shutil,subprocess,sys
+import json,shutil,subprocess
 from pathlib import Path
 from fractions import Fraction
 from .timeline import SyncError
 
-def _has_libass(ffmpeg_bin):
-    try:
-        cp=subprocess.run([str(ffmpeg_bin),'-hide_banner','-filters'],stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=10)
-        return b'Render ASS subtitles' in cp.stdout
-    except Exception:
-        return False
-
 def find_tool(name,*,need_libass=False):
-    cands=[]
-    found=shutil.which(name)
-    if found:cands.append(found)
-    if sys.platform=='darwin' and name in ['ffmpeg','ffprobe']:
-        cands.extend([f'/opt/homebrew/opt/ffmpeg-full/bin/{name}',f'/usr/local/opt/ffmpeg-full/bin/{name}',f'/opt/homebrew/bin/{name}',f'/usr/local/bin/{name}'])
-    elif os.name=='nt':
-        if name in ['mkvmerge','mkvextract']:
-            for var in ['ProgramFiles','ProgramFiles(x86)']:
-                root=os.environ.get(var)
-                if root:cands.append(str(Path(root)/'MKVToolNix'/(name+'.exe')))
-        elif name in ['ffmpeg','ffprobe']:
-            local_app=os.environ.get('LOCALAPPDATA','')
-            cands.extend([rf'C:\ffmpeg\bin\{name}.exe',rf'C:\Program Files\ffmpeg\bin\{name}.exe'])
-            if local_app:cands.append(str(Path(local_app)/'Microsoft/WinGet/Links'/(name+'.exe')))
-    uniq=[]
-    for c in cands:
-        if c and c not in uniq and Path(c).is_file():uniq.append(c)
-    if need_libass and name=='ffmpeg':
-        for c in uniq:
-            if _has_libass(c):return c
-    return uniq[0] if uniq else None
+    import pgs_core
+    if name=='ffmpeg':
+        p=pgs_core.find_ffmpeg(need_libass=need_libass)
+        if not p or (not Path(p).is_file() and not shutil.which(p)):return None
+        if need_libass and not pgs_core._ffmpeg_has_libass(p):return None
+        return p
+    if name=='ffprobe':
+        p=pgs_core.find_ffprobe()
+        return p if p and (Path(p).is_file() or shutil.which(p)) else None
+    if name=='mkvmerge':return pgs_core.find_mkvmerge()
+    if name=='mkvextract':return pgs_core.find_mkvextract()
+    return shutil.which(name)
 
 def run_tool(name,args,out,*,parse=False):
     out=Path(out);out.mkdir(parents=True,exist_ok=True)
@@ -86,16 +70,3 @@ def verify_reference_mapping(doc,out):
     ticks=[Fraction(line)*90 for line in p.read_text(encoding='utf-8-sig').splitlines() if line and not line.startswith('#')]
     if len(ticks)!=len(doc.sets)+1 or any(t!=s['pts'] for t,s in zip(ticks,doc.sets)):raise SyncError('Extracted SUP PTS does not match MKV block timeline; review origin mapping','REVIEW')
     return dict(status='PASS',display_sets=len(doc.sets),max_difference_ticks=0,terminal_marker_excluded=True)
-
-def doctor():
-    versions={}
-    for name in ['ffprobe','ffmpeg','mkvmerge','mkvextract']:
-        p=find_tool(name)
-        if p:
-            cp=subprocess.run([p,'--version' if name.startswith('mkv') else '-version'],stdout=subprocess.PIPE,stderr=subprocess.PIPE)
-            versions[name]=dict(path=p,version=cp.stdout.decode('utf-8','replace').splitlines()[:1])
-        else:versions[name]=dict(status='MISSING')
-    for mod in ['numpy','PIL']:
-        try:m=__import__(mod);versions[mod]=dict(version=m.__version__)
-        except ImportError:versions[mod]=dict(status='MISSING')
-    return dict(python=sys.version,tools=versions,media_mutation_supported=False,final_mkv_output_supported=False)
