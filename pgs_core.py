@@ -1095,7 +1095,7 @@ DEFAULT_DIALOGUE_BOX = {
     "y2_min": 920,
     "y2_max": 1080,
     "h_max": 220,
-    "w_max": 1850,
+    "w_max": 1920,
     "t_min": None,
     "t_max": None,
     "exclude_ranges": [],
@@ -1127,7 +1127,7 @@ def matches_dialogue_box(pts_sec: float, x: int, y: int, w: int, h: int, box_cfg
     y2_min = int(round(box_cfg.get("y2_min", 920) * scale))
     y2_max = int(round(box_cfg.get("y2_max", 1080) * scale))
     h_max = int(round(box_cfg.get("h_max", 220) * scale))
-    w_max = int(round(box_cfg.get("w_max", 1850) * scale))
+    w_max = int(round(box_cfg.get("w_max", 1920) * scale))
     return (y >= y_min) and (y2_min <= y2 <= y2_max) and (h <= h_max) and (w <= w_max)
 
 
@@ -1549,7 +1549,8 @@ def group_bottom_dialogues(
     strip_event_ids: Sequence[int] = (),
     fallback_all_objs: bool = False,
 ) -> List[dict]:
-    """Deduplicate consecutive PGS events sharing identical bottom dialogue pixels within 150ms."""
+    """Deduplicate consecutive PGS events sharing the same bottom dialogue within 150ms
+    (exact pixel hash, plus same-bbox palette-jitter / alpha-fade visual equivalence)."""
     ch = pgs.canvas[1]
     strip_id_set = {int(x) for x in strip_event_ids}
     merged: List[dict] = []
@@ -1567,9 +1568,26 @@ def group_bottom_dialogues(
         if not use_objs:
             continue
         ph = bottom_pixel_hash(use_objs, ev["pal"])
-        if merged and merged[-1]["pix_hash"] == ph and (st - merged[-1]["end"]) <= 0.15:
-            merged[-1]["end"] = max(merged[-1]["end"], en)
-            merged[-1]["ev_ids"].append(ev["id"])
+        is_same = False
+        if merged and (st - merged[-1]["end"]) <= 0.15:
+            prev = merged[-1]
+            is_same, prev_ya = same_bottom_dialogue(
+                prev["bot_objs"], prev["pal"], prev["pix_hash"],
+                use_objs, ev["pal"], ph, prev_ya=prev.get("_rep_ya"),
+            )
+            prev["_rep_ya"] = prev_ya
+        if is_same:
+            prev = merged[-1]
+            prev["end"] = max(prev["end"], en)
+            prev["ev_ids"].append(ev["id"])
+            if ph != prev["pix_hash"]:
+                cur_alpha = bottom_mean_alpha(use_objs, ev["pal"])
+                if cur_alpha > prev.get("_rep_alpha", 255.0) + 4.0:
+                    prev["bot_objs"] = use_objs
+                    prev["pal"] = ev["pal"]
+                    prev["pix_hash"] = ph
+                    prev["_rep_alpha"] = cur_alpha
+                    prev["_rep_ya"] = None
         else:
             merged.append({
                 "dlg_id": len(merged) + 1,
@@ -1582,7 +1600,12 @@ def group_bottom_dialogues(
                 "pix_hash": ph,
                 "bot_objs": use_objs,
                 "pal": ev["pal"],
+                "_rep_alpha": bottom_mean_alpha(use_objs, ev["pal"]),
+                "_rep_ya": None,
             })
+    for g in merged:
+        g.pop("_rep_alpha", None)
+        g.pop("_rep_ya", None)
     return merged
 
 
@@ -1644,6 +1667,119 @@ def bottom_pixel_hash(bot_objs: Sequence[Tuple[dict, dict]], pal: Dict[int, Tupl
         _BOT_PIX_HASH_CACHE.clear()
     _BOT_PIX_HASH_CACHE[ck] = dig
     return dig
+
+
+def _decode_bottom_ya(
+    bot_objs: Sequence[Tuple[dict, dict]],
+    pal: Dict[int, Tuple[int, int, int, int]],
+) -> List[Tuple[np.ndarray, np.ndarray]]:
+    y_lut = np.array([pal.get(i, (16, 128, 128, 0))[0] for i in range(256)], dtype=np.float32)
+    a_lut = np.array([pal.get(i, (16, 128, 128, 0))[3] for i in range(256)], dtype=np.float32)
+    out: List[Tuple[np.ndarray, np.ndarray]] = []
+    for _, od in bot_objs:
+        g = decode_rle_grid(od["rle"], od["w"], od["h"])
+        out.append((y_lut[g], a_lut[g]))
+    return out
+
+
+def bottom_mean_alpha(
+    bot_objs: Sequence[Tuple[dict, dict]],
+    pal: Dict[int, Tuple[int, int, int, int]],
+) -> float:
+    """Fast proxy for opacity of a bottom dialogue (max palette alpha among entries > 0)."""
+    return float(max((v[3] for v in pal.values()), default=0))
+
+
+def bottom_used_y_max(
+    bot_objs: Sequence[Tuple[dict, dict]],
+    pal: Dict[int, Tuple[int, int, int, int]],
+) -> Optional[int]:
+    """Return max BT.709 Y luminance among opaque/semi-opaque (alpha>=128) pixels actually
+    referenced by `bot_objs` (detects palette-starved unreadable black text in mixed frames)."""
+    ys: List[int] = []
+    for _, od in bot_objs:
+        g = decode_rle_grid(od["rle"], od["w"], od["h"])
+        for eid in np.unique(g).tolist():
+            ent = pal.get(eid)
+            if ent and ent[3] >= 128:
+                ys.append(int(ent[0]))
+    return max(ys) if ys else None
+
+
+def same_bottom_dialogue(
+    prev_objs: Sequence[Tuple[dict, dict]],
+    prev_pal: Dict[int, Tuple[int, int, int, int]],
+    prev_hash: bytes,
+    cur_objs: Sequence[Tuple[dict, dict]],
+    cur_pal: Dict[int, Tuple[int, int, int, int]],
+    cur_hash: bytes,
+    prev_ya: Optional[List[Tuple[np.ndarray, np.ndarray]]] = None,
+) -> Tuple[bool, Optional[List[Tuple[np.ndarray, np.ndarray]]]]:
+    """Return True if two adjacent bottom dialogues represent the same static line
+    (exact pixel hash OR identical object bboxes with palette-jitter / alpha-fade visual equivalence).
+    Rejects even single-character text edits sharing an identical bounding box."""
+    if prev_hash == cur_hash:
+        return True, prev_ya
+    if len(prev_objs) != len(cur_objs):
+        return False, prev_ya
+    for (c0, od0), (c1, od1) in zip(prev_objs, cur_objs):
+        if c0["x"] != c1["x"] or c0["y"] != c1["y"] or od0["w"] != od1["w"] or od0["h"] != od1["h"]:
+            return False, prev_ya
+    if prev_ya is None:
+        prev_ya = _decode_bottom_ya(prev_objs, prev_pal)
+    cur_ya = _decode_bottom_ya(cur_objs, cur_pal)
+    max_a0 = max((float(a.max()) for _, a in prev_ya if a.size), default=0.0)
+    max_a1 = max((float(a.max()) for _, a in cur_ya if a.size), default=0.0)
+    if max_a0 < 8.0 and max_a1 < 8.0:
+        return True, prev_ya
+    if min(max_a0, max_a1) < 24.0:
+        # Dim fade-in/out edge frame: verify dim silhouette sits inside the brighter frame's glyph mask
+        dim_total = 0
+        dim_hit = 0
+        for (y0, a0), (y1, a1) in zip(prev_ya, cur_ya):
+            if max_a0 <= max_a1:
+                ad, ab, md, mb = a0, a1, max_a0, max_a1
+            else:
+                ad, ab, md, mb = a1, a0, max_a1, max_a0
+            dm = ad >= max(4.0, md * 0.35)
+            n_dm = int(dm.sum())
+            if n_dm == 0:
+                continue
+            dim_total += n_dm
+            dim_hit += int((ab[dm] >= max(8.0, mb * 0.15)).sum())
+        return (dim_total > 0 and (dim_hit / dim_total) >= 0.90), prev_ya
+
+    fg_total = 0
+    fg_na_big = 0
+    na_sum = 0.0
+    bv_total = 0
+    bv_y_big = 0
+    y_sum = 0.0
+    for (y0, a0), (y1, a1) in zip(prev_ya, cur_ya):
+        na0 = a0 / max_a0
+        na1 = a1 / max_a1
+        fg = (na0 > 0.35) | (na1 > 0.35)
+        n_fg = int(fg.sum())
+        if n_fg > 0:
+            fg_total += n_fg
+            dna = np.abs(na0[fg] - na1[fg])
+            na_sum += float(dna.sum())
+            fg_na_big += int((dna > 0.25).sum())
+        bv = (na0 > 0.50) & (na1 > 0.50)
+        n_bv = int(bv.sum())
+        if n_bv > 0:
+            bv_total += n_bv
+            dy = np.abs(y0[bv] - y1[bv])
+            y_sum += float(dy.sum())
+            bv_y_big += int((dy > 40.0).sum())
+    if fg_total == 0:
+        return False, prev_ya
+    mean_dna = na_sum / fg_total
+    big_dna = fg_na_big / fg_total
+    mean_dy = y_sum / max(1, bv_total)
+    big_dy = bv_y_big / max(1, bv_total)
+    is_same = (mean_dna <= 0.03) and (big_dna <= 0.01) and (mean_dy <= 12.0) and (big_dy <= 0.01)
+    return is_same, prev_ya
 
 
 def nonbot_pixel_hash(nonbot_objs: Sequence[Tuple[dict, dict]], pal: Dict[int, Tuple[int, int, int, int]]) -> bytes:
@@ -2552,6 +2688,119 @@ def _compile_term_regex(term: str) -> re.Pattern:
     if _ASCII_LATIN_TERM_RE.fullmatch(t):
         return re.compile(r"(?<![A-Za-z0-9])" + re.escape(t) + r"(?:['\u2019]s)?(?![A-Za-z0-9])", re.IGNORECASE)
     return re.compile(re.escape(t), re.IGNORECASE)
+
+
+def _term_matches_in_text(term: str, rx: re.Pattern, text: str) -> List[re.Match]:
+    """Find matches of `term` in `text`, enforcing case sensitivity when `term` is a capitalized
+    proper noun/acronym so all-lowercase common nouns (`billy club`, `raise a banner`, `pushed from the nest`)
+    never false-match capitalized names (`Billy`, `Banner`, `NEST`)."""
+    if not text:
+        return []
+    matches = list(rx.finditer(text))
+    if not matches:
+        return []
+    if any(c.isupper() for c in term):
+        return [m for m in matches if any(c.isupper() for c in m.group(0))]
+    return matches
+
+
+def _term_word_tokens(nk: str) -> Tuple[str, ...]:
+    return tuple(t for t in re.split(r"[\s\-]+", nk) if t)
+
+
+def _is_contiguous_subseq(sub: Tuple[str, ...], full: Tuple[str, ...]) -> bool:
+    if not sub or len(sub) >= len(full):
+        return False
+    m = len(sub)
+    return any(full[i : i + m] == sub for i in range(len(full) - m + 1))
+
+
+def _build_super_term_map(terms: Sequence[Tuple[str, str]]) -> Dict[str, List[Tuple[str, re.Pattern]]]:
+    """Map each term's norm_key to compiled regexes of strictly longer compound terms containing it
+    as a contiguous word subsequence (e.g. `maximoff` -> `Wanda Maximoff`, `avengers` -> `Avengers Tower`)."""
+    uniq: Dict[str, Tuple[str, Tuple[str, ...], re.Pattern]] = {}
+    for nk, disp in terms:
+        if not nk or not disp or nk in uniq:
+            continue
+        uniq[nk] = (disp, _term_word_tokens(nk), _compile_term_regex(disp))
+    out: Dict[str, List[Tuple[str, re.Pattern]]] = {}
+    items = list(uniq.items())
+    for nk, (_, toks, _) in items:
+        if not toks:
+            continue
+        supers = [
+            (other_disp, other_rx, len(other_toks), len(other_disp))
+            for other_nk, (other_disp, other_toks, other_rx) in items
+            if other_nk != nk and _is_contiguous_subseq(toks, other_toks)
+        ]
+        if supers:
+            supers.sort(key=lambda x: (-x[2], -x[3]))
+            out[nk] = [(d, rx) for d, rx, _, _ in supers]
+    return out
+
+
+def _mask_super_terms(text: str, super_rxs: Sequence[Tuple[str, re.Pattern]]) -> str:
+    """Mask occurrences of longer compound terms in `text` before testing a shorter component term."""
+    if not text or not super_rxs:
+        return text
+    cur = text
+    for s_term, s_rx in super_rxs:
+        hits = _term_matches_in_text(s_term, s_rx, cur)
+        if not hits:
+            continue
+        buf = list(cur)
+        for m in hits:
+            for k in range(m.start(), m.end()):
+                buf[k] = " "
+        cur = "".join(buf)
+    return cur
+
+
+def _row_time_span(row: dict) -> Tuple[Optional[float], Optional[float]]:
+    st = row.get("ref_start")
+    if st is None:
+        st = row.get("sup_start")
+    if st is None:
+        st = row.get("start_sec")
+    en = row.get("sup_end")
+    if en is None:
+        en = row.get("end_sec")
+    if st is not None:
+        st_f = float(st)
+        en_f = float(en) if en is not None else (st_f + 3.0)
+        return st_f, max(st_f, en_f)
+    return None, None
+
+
+def _rows_temporally_adjacent(
+    span_a: Tuple[Optional[float], Optional[float]],
+    span_b: Tuple[Optional[float], Optional[float]],
+) -> bool:
+    s1, e1 = span_a
+    s2, e2 = span_b
+    if s1 is None or s2 is None:
+        return True
+    if s1 > s2:
+        s1, e1, s2, e2 = s2, e2, s1, e1
+    assert e1 is not None
+    return (s2 - s1) <= 6.5 or ((s2 - e1) <= 3.0 and (s2 - s1) <= 10.0)
+
+
+def _covered_by_adjacent_row(
+    idx: int,
+    g_zh: str,
+    eff_zhs: Sequence[str],
+    match_cnts: Sequence[int],
+    spans: Sequence[Tuple[Optional[float], Optional[float]]],
+) -> bool:
+    """Return True if a ±1 temporally adjacent row carries the expected Chinese term due to
+    EN/ZH clause reordering (requires neighbor to contain more `g_zh` hits than its own EN mentions)."""
+    n = len(eff_zhs)
+    for j in (idx - 1, idx + 1):
+        if 0 <= j < n and _rows_temporally_adjacent(spans[idx], spans[j]):
+            if eff_zhs[j] and eff_zhs[j].count(g_zh) > match_cnts[j]:
+                return True
+    return False
 _KATAKANA_PROPER_RE = re.compile(r"([\u30A1-\u30FA\u30FC・]{3,})")
 _KATAKANA_STOPWORDS = {
     "テレビ", "カメラ", "スマホ", "トイレ", "ホテル", "コーヒー", "メール", "ニュース", "タクシー", "ベッド",
@@ -2740,9 +2989,9 @@ def extract_cross_batch_watch_terms(
                 for lw in re.findall(r"\b[a-z]{3,}\b", clean):
                     lowercase_vocab.add(lw)
 
-                # 1. Explicit glossary hits (always run, even on ALL-CAPS or CJK lines)
+                # 1. Explicit glossary hits (always run, even on ALL-CAPS or CJK lines; respects proper-noun case guard)
                 for rx, g_term in gloss_patterns:
-                    if rx.search(clean):
+                    if _term_matches_in_text(g_term, rx, clean):
                         _record(g_term, bid, ridx)
 
                 latin_letters = [c for c in clean if "A" <= c <= "Z" or "a" <= c <= "z"]
@@ -3494,28 +3743,55 @@ def classify_nonbot_samples(
             ocr_used = False
 
     max_t = max([total_dur_sec] + [float(s.get("end", 0.0)) for s in nonbot_samples] + [1.0])
-    # Pre-detect horizontal scrolling marquee runs in opening (<=180s) or ending (>=max_t-240s) narrow banners
-    marquee_idxs: set = set()
-    for i, s in enumerate(nonbot_samples):
+    scale_x = cw / 1920.0
+    # Pre-detect horizontal scrolling marquee runs in opening (<=180s) or ending (>=max_t-240s) narrow banners.
+    # Requires short per-frame duration (<=0.55s) AND monotonic horizontal center (`x_center`) motion so
+    # static centered 2-5s top-bar lyrics (varying width, fixed center ~cw/2) are NEVER misclassified.
+    # Edge-band marquees (top <=160px or bottom >=920px) are high-confidence fansub ads; mid-screen
+    # horizontal scrolls without ad keywords (e.g. in-universe TV news tickers) are flagged `uncertain`.
+    sample_geom: List[Tuple[float, float, float, float, float]] = []
+    for s in nonbot_samples:
         st = float(s["start"])
-        h_norm = (float(s["y_bot"]) - float(s["y_top"])) / max(0.1, scale_y)
+        en = float(s.get("end", st))
+        dur = max(0.0, en - st)
+        boxes_s = [obj_bbox(r, od) for r, od in s["objs"]]
+        x1_s = min(b[0] for b in boxes_s)
+        x2_s = max(b[0] + b[2] for b in boxes_s)
+        xc_s = 0.5 * (x1_s + x2_s)
+        sample_geom.append((st, dur, xc_s, float(s["y_top"]), float(s["y_bot"])))
+
+    edge_marquee_idxs: set = set()
+    mid_marquee_idxs: set = set()
+    min_xc_step = 20.0 * max(0.25, scale_x)
+    for i, (st, dur_i, xc_i, y_top_i, y_bot_i) in enumerate(sample_geom):
+        y_top_norm = y_top_i / max(0.1, scale_y)
+        y_bot_norm = y_bot_i / max(0.1, scale_y)
+        h_norm = y_bot_norm - y_top_norm
         in_edge_window = (st <= 180.0) or (max_t >= 600.0 and st >= max_t - 240.0)
-        if not in_edge_window or h_norm > 95.0:
+        if not in_edge_window or h_norm > 95.0 or dur_i > 0.55:
             continue
-        boxes_i = [obj_bbox(r, od) for r, od in s["objs"]]
-        xi = min(b[0] for b in boxes_i)
-        near_same_y = 0
-        for j in range(max(0, i - 3), min(len(nonbot_samples), i + 4)):
+        pos_dir = 0
+        neg_dir = 0
+        for j in range(max(0, i - 3), min(len(sample_geom), i + 4)):
             if j == i:
                 continue
-            sj = nonbot_samples[j]
-            if abs(float(sj["start"]) - st) <= 6.0 and abs(float(sj["y_top"]) - float(s["y_top"])) <= 18.0:
-                boxes_j = [obj_bbox(r, od) for r, od in sj["objs"]]
-                xj = min(b[0] for b in boxes_j)
-                if abs(xj - xi) >= 20:
-                    near_same_y += 1
-        if near_same_y >= 2:
-            marquee_idxs.add(i)
+            st_j, dur_j, xc_j, y_top_j, _ = sample_geom[j]
+            dt_ij = st_j - st
+            if abs(dt_ij) < 1e-3 or abs(dt_ij) > 6.0 or dur_j > 0.55:
+                continue
+            if abs(y_top_j - y_top_i) > 18.0 * max(0.25, scale_y):
+                continue
+            # Signed horizontal shift along forward time direction
+            signed_dx = (xc_j - xc_i) * (1.0 if dt_ij > 0.0 else -1.0)
+            if signed_dx >= min_xc_step:
+                pos_dir += 1
+            elif signed_dx <= -min_xc_step:
+                neg_dir += 1
+        if max(pos_dir, neg_dir) >= 2:
+            if y_top_norm <= 160.0 or y_bot_norm >= 920.0:
+                edge_marquee_idxs.add(i)
+            else:
+                mid_marquee_idxs.add(i)
 
     classified: List[dict] = []
     ad_rows: List[dict] = []
@@ -3527,14 +3803,18 @@ def classify_nonbot_samples(
         x2 = max(b[0] + b[2] for b in boxes)
         y2 = max(b[1] + b[3] for b in boxes)
         is_kw_ad = bool(txt and _FANSUB_AD_RE.search(txt))
-        is_mq = i in marquee_idxs
+        is_edge_mq = i in edge_marquee_idxs
+        is_mid_mq = i in mid_marquee_idxs
         is_top_bar = is_top_bar_lyric_or_note([x1, y1, x2, y2], cw, ch)
         st = float(s["start"])
         in_edge_banner = ((st <= 120.0) or (max_t >= 600.0 and st >= max_t - 180.0)) and (y1 <= int(140 * scale_y))
 
-        if is_kw_ad or is_mq:
+        if is_kw_ad or is_edge_mq:
             cat = "ad_candidate"
             reason = "ad_keyword" if is_kw_ad else "scrolling_marquee"
+        elif is_mid_mq:
+            cat = "uncertain"
+            reason = "midscreen_scrolling_verify"
         elif ocr_used and txt and conf >= 0.78:
             cat = "top_bar_lyric_or_note" if is_top_bar else "sign_or_fx"
             reason = "clean_ocr_non_ad"
@@ -3932,6 +4212,7 @@ def prescan_aligned_rows(
     length_anomalies: List[dict] = []
     text_glitches: List[dict] = []
     low_ocr_rows: List[dict] = []
+    dark_bot_palette_rows: List[dict] = []
     glossary_drifts: List[dict] = []
 
     gloss_compiled = [
@@ -3939,11 +4220,18 @@ def prescan_aligned_rows(
         for nk, g in glossary_norm.items()
         if g.get("term") and g.get("zh")
     ]
+    gloss_super_map = _build_super_term_map([(nk, g_term) for nk, g_term, _, _ in gloss_compiled])
 
-    for row in aligned_rows:
+    row_refs = [str(r.get("ref_text") or "").strip() for r in aligned_rows]
+    row_zh_en = [_extract_row_zh_en(r) for r in aligned_rows]
+    row_zhs = [p[0] for p in row_zh_en]
+    row_spans = [_row_time_span(r) for r in aligned_rows]
+    row_metas: List[dict] = []
+
+    for idx_r, row in enumerate(aligned_rows):
         flags: List[str] = []
-        ref_t = str(row.get("ref_text") or "").strip()
-        zh_t, sub_en = _extract_row_zh_en(row)
+        ref_t = row_refs[idx_r]
+        zh_t, sub_en = row_zh_en[idx_r]
         r_meta = {
             "row_idx": row.get("row_idx"),
             "id": _row_compact_id(row),
@@ -3952,6 +4240,7 @@ def prescan_aligned_rows(
             "sup_event_id": row.get("sup_event_id"),
             "line_num": row.get("line_num"),
         }
+        row_metas.append(r_meta)
 
         is_miss = bool(row.get("missing_in_sup") or row.get("missing_in_sub"))
         if is_miss and not is_placeholder_ref_text(ref_t) and not row.get("covered_by_top_lyric"):
@@ -3961,6 +4250,10 @@ def prescan_aligned_rows(
         if row.get("forced_overlap"):
             flags.append("FORCED")
             forced_rows.append({**r_meta, "ref_text": ref_t[:80], "zh": zh_t[:80]})
+
+        if row.get("dark_bot_palette"):
+            flags.append("DARK_BOT_PALETTE")
+            dark_bot_palette_rows.append({**r_meta, "bot_y_max": row.get("bot_y_max"), "ref_text": ref_t[:80]})
 
         if row.get("low_ocr_conf"):
             flags.append("LOW_OCR")
@@ -3990,18 +4283,29 @@ def prescan_aligned_rows(
             flags.append("GLITCH")
             text_glitches.append({**r_meta, "reasons": glitch_reasons, "ref": ref_t[:80], "sub": full_sub[:80]})
 
-        # Deterministic glossary mismatch check (0-token!)
-        if ref_t and zh_t and gloss_compiled:
-            for nk, g_term, g_zh, rx in gloss_compiled:
-                if rx.search(ref_t) and g_zh not in zh_t:
-                    if "GLOSS" not in flags:
-                        flags.append("GLOSS")
-                    glossary_drifts.append({
-                        **r_meta, "term": g_term, "expected_zh": g_zh, "observed_zh_line": zh_t[:90],
-                    })
-
         if flags:
             row["prescan_flags"] = flags
+
+    # Deterministic glossary mismatch check (0-token, with case guard, super-term masking & ±1 adjacent row window!)
+    if gloss_compiled:
+        for nk, g_term, g_zh, rx in gloss_compiled:
+            super_rxs = gloss_super_map.get(nk, ())
+            match_cnts = [
+                len(_term_matches_in_text(g_term, rx, _mask_super_terms(rt, super_rxs))) if rt else 0
+                for rt in row_refs
+            ]
+            for idx_r, m_cnt in enumerate(match_cnts):
+                zh_t = row_zhs[idx_r]
+                if m_cnt <= 0 or not zh_t or g_zh in zh_t:
+                    continue
+                if _covered_by_adjacent_row(idx_r, g_zh, row_zhs, match_cnts, row_spans):
+                    continue
+                fl = aligned_rows[idx_r].setdefault("prescan_flags", [])
+                if "GLOSS" not in fl:
+                    fl.append("GLOSS")
+                glossary_drifts.append({
+                    **row_metas[idx_r], "term": g_term, "expected_zh": g_zh, "observed_zh_line": zh_t[:90],
+                })
 
     # 0-token full-film proper-noun co-occurrence & frequency-clustered split detector
     target_terms: Dict[str, Tuple[str, Optional[str]]] = {}
@@ -4021,12 +4325,12 @@ def prescan_aligned_rows(
         rx = _compile_term_regex(disp)
         hits = []
         zh_lines = []
-        for row in aligned_rows:
-            ref_t = str(row.get("ref_text") or "")
-            zh_t, _ = _extract_row_zh_en(row)
-            if not zh_t:
+        for idx_r, row in enumerate(aligned_rows):
+            ref_t = row_refs[idx_r]
+            zh_t = row_zhs[idx_r]
+            if not zh_t or not ref_t:
                 continue
-            if rx.search(ref_t):
+            if _term_matches_in_text(disp, rx, ref_t):
                 hits.append({
                     "row_idx": row.get("row_idx"),
                     "id": _row_compact_id(row),
@@ -4066,6 +4370,7 @@ def prescan_aligned_rows(
         "length_anomalies_count": len(length_anomalies),
         "text_glitches_count": len(text_glitches),
         "low_ocr_rows_count": len(low_ocr_rows),
+        "dark_bot_palette_count": len(dark_bot_palette_rows),
         "glossary_drifts_count": len(glossary_drifts),
         "suspected_term_splits_count": len(suspected_term_splits),
         "missing_rows": missing_rows[:40],
@@ -4073,6 +4378,7 @@ def prescan_aligned_rows(
         "length_anomalies": length_anomalies[:30],
         "text_glitches": text_glitches[:30],
         "low_ocr_rows": low_ocr_rows[:40],
+        "dark_bot_palette_rows": dark_bot_palette_rows[:40],
         "glossary_drifts": glossary_drifts[:40],
         "suspected_term_splits": suspected_term_splits[:30],
         "term_cooccurrence_count": len(term_cooccurrence),
@@ -4100,7 +4406,7 @@ def select_spot_check_rows(
         return 0.0
 
     # 1. High-priority 0-token anomalies
-    prio_rank = {"MISS": 0, "FORCED": 1, "GLOSS": 2, "GLITCH": 3, "LEN": 4, "LOW_OCR": 5}
+    prio_rank = {"MISS": 0, "DARK_BOT_PALETTE": 1, "FORCED": 2, "GLOSS": 3, "GLITCH": 4, "LEN": 5, "LOW_OCR": 6}
     anom_cands: List[Tuple[int, int, str]] = []
     for i, r in enumerate(aligned_rows):
         fls = [f for f in (r.get("prescan_flags") or []) if f in prio_rank]
@@ -4357,25 +4663,39 @@ def extract_fulltext_canonical_terms(
             return str(ed["zh"]).strip()
         return _extract_row_zh_en(row)[0]
 
+    ref_texts = [str(r.get("ref_text") or "") for r in full_rows]
+    eff_zhs = [_effective_zh(r) for r in full_rows]
+    row_spans = [_row_time_span(r) for r in full_rows]
+
     canonical: Dict[str, str] = {}
     gloss_mismatches: List[dict] = []
 
-    # 1. Verify glossary terms across 100% of full-text rows
+    gloss_super_map = _build_super_term_map([(nk, g["term"]) for nk, g in glossary_norm.items() if g.get("term")])
+
+    # 1. Verify glossary terms across 100% of full-text rows (with case guard, super-term masking & ±1 adjacent row window)
     for nk, g in glossary_norm.items():
         disp, g_zh = g["term"], g["zh"]
         canonical[disp] = g_zh
         rx = _compile_term_regex(disp)
+        super_rxs = gloss_super_map.get(nk, ())
+        match_cnts = [
+            len(_term_matches_in_text(disp, rx, _mask_super_terms(rt, super_rxs))) if rt else 0
+            for rt in ref_texts
+        ]
         bad_rows = []
-        for row in full_rows:
-            ref_t = str(row.get("ref_text") or "")
-            eff_zh = _effective_zh(row)
-            if ref_t and eff_zh and rx.search(ref_t) and g_zh not in eff_zh:
-                bad_rows.append({
-                    "row_idx": row.get("row_idx"),
-                    "id": _row_compact_id(row),
-                    "tc": row.get("ref_tc") or row.get("sup_tc") or row.get("start_tc") or "",
-                    "effective_zh": eff_zh[:90],
-                })
+        for idx_r, m_cnt in enumerate(match_cnts):
+            eff_zh = eff_zhs[idx_r]
+            if m_cnt <= 0 or not eff_zh or g_zh in eff_zh:
+                continue
+            if _covered_by_adjacent_row(idx_r, g_zh, eff_zhs, match_cnts, row_spans):
+                continue
+            row = full_rows[idx_r]
+            bad_rows.append({
+                "row_idx": row.get("row_idx"),
+                "id": _row_compact_id(row),
+                "tc": row.get("ref_tc") or row.get("sup_tc") or row.get("start_tc") or "",
+                "effective_zh": eff_zh[:90],
+            })
         if bad_rows:
             gloss_mismatches.append({
                 "term": disp,
@@ -4384,21 +4704,40 @@ def extract_fulltext_canonical_terms(
                 "mismatched_rows": bad_rows[:20],
             })
 
-    # 2. Infer consistent CJK canonical stems for high-frequency cross-film watch_terms (>= 3 hits)
-    for w in watch_terms:
+    # 2. Infer consistent CJK canonical stems for high-frequency cross-film watch_terms (>= 3 standalone hits).
+    # Mask longer compound terms first so surname-only keys (`Maximoff`) never inherit a full name
+    # (`旺达·马克西莫夫` from `Wanda Maximoff`), and reject multi-part `A·B` stems for pure single-word keys.
+    all_term_pairs: List[Tuple[str, str]] = [(nk, g["term"]) for nk, g in glossary_norm.items() if g.get("term")]
+    watch_sorted = sorted(
+        watch_terms,
+        key=lambda w: (-len(_term_word_tokens(normalize_term_key(str(w.get("term") or "")))), -len(str(w.get("term") or ""))),
+    )
+    for w in watch_sorted:
+        disp_w = str(w.get("term") or "").strip()
+        nk_w = normalize_term_key(disp_w)
+        if nk_w and disp_w:
+            all_term_pairs.append((nk_w, disp_w))
+    all_super_map = _build_super_term_map(all_term_pairs)
+
+    for w in watch_sorted:
         disp = str(w.get("term") or "").strip()
         nk = normalize_term_key(disp)
         if not nk or disp in canonical or nk in glossary_norm:
             continue
         rx = _compile_term_regex(disp)
+        super_rxs = all_super_map.get(nk, ())
         zhs = []
-        for row in full_rows:
-            ref_t = str(row.get("ref_text") or "")
-            eff_zh = _effective_zh(row)
-            if ref_t and eff_zh and rx.search(ref_t):
+        for idx_r, rt in enumerate(ref_texts):
+            eff_zh = eff_zhs[idx_r]
+            if not rt or not eff_zh:
+                continue
+            masked = _mask_super_terms(rt, super_rxs)
+            if _term_matches_in_text(disp, rx, masked):
                 zhs.append(eff_zh)
         if len(zhs) >= 3:
             stem = _longest_common_cjk_sub(zhs, min_len=2)
             if stem and 2 <= len(stem) <= 10:
+                if re.fullmatch(r"[A-Za-z]+", disp) and re.search(r"[\u4e00-\u9fff][·•・][\u4e00-\u9fff]", stem):
+                    continue
                 canonical[disp] = stem
     return canonical, gloss_mismatches

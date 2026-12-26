@@ -249,7 +249,11 @@ def _ocr_auto_anchors_for_sup(
             avg_c = float(om.get("ocr_avg_conf", om.get("ocr_min_conf", 0.0)))
             if avg_c < min_conf:
                 continue
-            src_ev = src_by_set.get(d["set_id"]) or src_by_ticks.get(d["start_tick"])
+            src_ev = src_by_ticks.get(d["start_tick"])
+            if src_ev is None and d.get("set_id") is not None:
+                cand_ev = src_by_set.get(int(d["set_id"]) + 1)
+                if cand_ev is not None and abs(int(round(float(cand_ev.start) * 90000.0)) - int(d["start_tick"])) <= 90:
+                    src_ev = cand_ev
             if src_ev is None:
                 continue
             matched_pair = None
@@ -289,10 +293,16 @@ def _ocr_auto_anchors_for_sup(
         chain.reverse()
 
         anchors_obj: List[Anchor] = []
-        for idx_a, c in enumerate(chain, 1):
+        prev_src = None
+        prev_tgt = None
+        for c in chain:
             _, _, src_ev, _, txt_raw, conf, _, rev = c  # type: ignore[misc]
+            if prev_src is not None and (src_ev.start <= prev_src or rev.start <= prev_tgt):
+                continue
+            prev_src = src_ev.start
+            prev_tgt = rev.start
             anchors_obj.append(Anchor(
-                str(idx_a), src_ev.start, rev.start, src_ev.id, rev.id,
+                str(len(anchors_obj) + 1), src_ev.start, rev.start, src_ev.id, rev.id,
                 f"RapidOCR exact normalized match (conf={conf:.2f}): {txt_raw[:140]}",
             ))
 

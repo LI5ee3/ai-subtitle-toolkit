@@ -37,7 +37,9 @@ from pgs_core import (
     analyze_pgs_color_range,
     analyze_term_consistency,
     audio_filter_candidates,
+    bottom_mean_alpha,
     bottom_pixel_hash,
+    bottom_used_y_max,
     build_review_rules,
     calibrate_dialogue_box,
     classify_nonbot_samples,
@@ -83,6 +85,7 @@ from pgs_core import (
     probe_media_streams,
     read_ref_metadata,
     render_objs_rgba,
+    same_bottom_dialogue,
     select_spot_check_rows,
     write_compact_tsv_batches,
 )
@@ -680,11 +683,31 @@ def cmd_sheets(args: argparse.Namespace) -> None:
             continue
 
         ph = bottom_pixel_hash(bot_objs, ev["pal"])
-        if merged and merged[-1]["pix_hash"] == ph and (st - merged[-1]["end"]) <= 0.15:
-            merged[-1]["end"] = max(merged[-1]["end"], en)
-            merged[-1]["end_tick"] = max(merged[-1]["end_tick"], ev["end"] or ev["start"])
-            merged[-1]["last_ev_id"] = ev["id"]
-            merged[-1]["frame_count"] += 1
+        is_same = False
+        if merged and (st - merged[-1]["end"]) <= 0.15:
+            prev = merged[-1]
+            is_same, prev_ya = same_bottom_dialogue(
+                prev["bot_objs"], prev["pal"], prev["pix_hash"],
+                bot_objs, ev["pal"], ph, prev_ya=prev.get("_rep_ya"),
+            )
+            prev["_rep_ya"] = prev_ya
+        if is_same:
+            prev = merged[-1]
+            prev["end"] = max(prev["end"], en)
+            prev["end_tick"] = max(prev["end_tick"], ev["end"] or ev["start"])
+            prev["last_ev_id"] = ev["id"]
+            prev["frame_count"] += 1
+            if nonbot_objs:
+                prev["has_nonbot"] = True
+            if ph != prev["pix_hash"]:
+                cur_alpha = bottom_mean_alpha(bot_objs, ev["pal"])
+                if cur_alpha > prev.get("_rep_alpha", 255.0) + 4.0:
+                    prev["rep_ev_idx"] = idx
+                    prev["bot_objs"] = bot_objs
+                    prev["pal"] = ev["pal"]
+                    prev["pix_hash"] = ph
+                    prev["_rep_alpha"] = cur_alpha
+                    prev["_rep_ya"] = None
         else:
             merged.append({
                 "dlg_id": len(merged) + 1,
@@ -699,6 +722,9 @@ def cmd_sheets(args: argparse.Namespace) -> None:
                 "rep_ev_idx": idx,
                 "bot_objs": bot_objs,
                 "pal": ev["pal"],
+                "has_nonbot": bool(nonbot_objs),
+                "_rep_alpha": bottom_mean_alpha(bot_objs, ev["pal"]),
+                "_rep_ya": None,
             })
 
     def _overlaps_forced(t0: float, t1: float) -> bool:
@@ -796,6 +822,17 @@ def cmd_sheets(args: argparse.Namespace) -> None:
         except Exception:
             pass
 
+    color_range = analyze_pgs_color_range(pgs, box_cfg=box_cfg, video_transfer=video_transfer)
+    y_p50_ref = color_range.get("y_p50")
+    for d in merged:
+        max_pal_y = max((v[0] for v in d["pal"].values() if v[3] >= 128), default=255)
+        if d.get("has_nonbot") or max_pal_y < 100:
+            ym = bottom_used_y_max(d["bot_objs"], d["pal"])
+            d["bot_y_max"] = ym
+            d["dark_bot_palette"] = bool(ym is not None and ym < 100 and (y_p50_ref is None or y_p50_ref >= 120))
+        else:
+            d["dark_bot_palette"] = False
+
     req_mode = str(getattr(args, "review_mode", "review") or "review").strip().lower()
     eff_mode = req_mode
     review_mode_fallback_note = None
@@ -845,7 +882,10 @@ def cmd_sheets(args: argparse.Namespace) -> None:
             "missing_in_sup": is_true_missing,
             "covered_by_top_lyric": bool(row["covered_by_top_lyric"]),
             "forced_overlap": bool(row["forced_overlap"]),
+            "dark_bot_palette": bool(d and d.get("dark_bot_palette")),
         }
+        if d is not None and d.get("bot_y_max") is not None:
+            entry["bot_y_max"] = d["bot_y_max"]
         if d is not None and d["dlg_id"] in ocr_map:
             om = ocr_map[d["dlg_id"]]
             entry.update({
@@ -853,8 +893,10 @@ def cmd_sheets(args: argparse.Namespace) -> None:
                 "ocr_en": om["ocr_en"],
                 "ocr_text": om["ocr_text"],
                 "ocr_min_conf": om["ocr_min_conf"],
-                "low_ocr_conf": om["low_ocr_conf"],
+                "low_ocr_conf": bool(om["low_ocr_conf"] or entry["dark_bot_palette"]),
             })
+        elif entry["dark_bot_palette"]:
+            entry["low_ocr_conf"] = True
         audit_index.append(entry)
         row_obj_by_idx[r_i] = row
 
@@ -1021,7 +1063,8 @@ def cmd_sheets(args: argparse.Namespace) -> None:
                     om = ocr_map[did]
                     upd = {
                         "ocr_zh": om["ocr_zh"], "ocr_en": om["ocr_en"], "ocr_text": om["ocr_text"],
-                        "ocr_min_conf": om["ocr_min_conf"], "low_ocr_conf": om["low_ocr_conf"],
+                        "ocr_min_conf": om["ocr_min_conf"],
+                        "low_ocr_conf": bool(om["low_ocr_conf"] or sr.get("dark_bot_palette")),
                     }
                     sr.update(upd)
                     if sr["row_idx"] in idx_by_r:
@@ -1105,8 +1148,7 @@ def cmd_sheets(args: argparse.Namespace) -> None:
                     "p90_ms": round(float(np.percentile(vals, 90)), 1),
                 })
 
-    # 6. HDR/PQ vs SDR palette diagnosis + Forced event summary (+ optional ProofPGS cross-check)
-    color_range = analyze_pgs_color_range(pgs, box_cfg=box_cfg, video_transfer=video_transfer)
+    # 6. Forced event summary (+ optional ProofPGS cross-check; color_range computed earlier)
     forced_evs = [
         {"ev_id": ev["id"], "start": round(ev["start"] / 90000.0, 3), "tc": fmt_tc(ev["start"] / 90000.0)}
         for ev in pgs.events if ev.get("forced")
@@ -1443,8 +1485,9 @@ def cmd_sheets(args: argparse.Namespace) -> None:
         "prescan_counts": {
             k: prescan_summary.get(k, 0) for k in (
                 "missing_gaps_count", "forced_overlap_count", "length_anomalies_count",
-                "text_glitches_count", "low_ocr_rows_count", "glossary_drifts_count",
-                "suspected_term_splits_count", "autofix_edits_count", "skipped_trivial_rows_count",
+                "text_glitches_count", "low_ocr_rows_count", "dark_bot_palette_count",
+                "glossary_drifts_count", "suspected_term_splits_count",
+                "autofix_edits_count", "skipped_trivial_rows_count",
             )
         },
         "bottom_geometry": {
@@ -1621,21 +1664,30 @@ def cmd_proof_sheet(args: argparse.Namespace) -> None:
             "note": ins.get("note", "漏译补录"),
         })
 
-    # 3. Low-OCR-confidence rows not already included above (sorted by lowest confidence first)
+    # 3. Palette-starved dark bottom dialogues (always included first!) + Low-OCR-confidence rows
+    dark_cands = [
+        r for r in audit_rows
+        if r.get("dark_bot_palette") and r.get("sup_dlg_id") not in seen_dlgs and r.get("sup_event_id") in ev_id_to_dlg
+    ]
     low_ocr_cands = [
         r for r in audit_rows
-        if r.get("low_ocr_conf") and r.get("sup_dlg_id") not in seen_dlgs and r.get("sup_event_id") in ev_id_to_dlg
+        if r.get("low_ocr_conf") and not r.get("dark_bot_palette")
+        and r.get("sup_dlg_id") not in seen_dlgs and r.get("sup_event_id") in ev_id_to_dlg
     ]
     low_ocr_cands.sort(key=lambda r: (bool(str(r.get("ocr_zh") or "").strip()), float(r.get("ocr_min_conf", 0.0))))
-    for r in low_ocr_cands[: max(0, int(args.max_low_ocr))]:
+    for r in dark_cands + low_ocr_cands[: max(0, int(args.max_low_ocr))]:
         dlg = ev_id_to_dlg[int(r["sup_event_id"])]
+        if dlg["dlg_id"] in seen_dlgs:
+            continue
         seen_dlgs.add(dlg["dlg_id"])
+        is_dark = bool(r.get("dark_bot_palette"))
         proof_items.append({
             "category": "LOW_OCR",
+            "dark_bot_palette": is_dark,
             "index": None,
-            "badge": f"LOW_OCR conf={r.get('ocr_min_conf', 0.0):.2f}",
-            "color": (125, 225, 255),
-            "bg": (22, 32, 44),
+            "badge": f"DARK_BOT_PALETTE Y_max={r.get('bot_y_max', '?')}" if is_dark else f"LOW_OCR conf={r.get('ocr_min_conf', 0.0):.2f}",
+            "color": (255, 145, 90) if is_dark else (125, 225, 255),
+            "bg": (52, 28, 18) if is_dark else (22, 32, 44),
             "dlg": dlg,
             "sup_event_id": dlg["first_ev_id"],
             "ref_id": r.get("ref_id"),
@@ -1644,7 +1696,7 @@ def cmd_proof_sheet(args: argparse.Namespace) -> None:
             "ocr_text": str(r.get("ocr_text") or ""),
             "proposed_zh": "",
             "proposed_en": "",
-            "note": "verify original bitmap against OCR",
+            "note": "palette-starved dark bottom text; re-render via add_edit" if is_dark else "verify original bitmap against OCR",
         })
 
     # 4. Small evenly-spaced sanity check across surviving lines
@@ -1765,8 +1817,12 @@ def cmd_proof_sheet(args: argparse.Namespace) -> None:
                 "action": "no_change",
                 "zh": "",
                 "en": it["ref_text"],
-                "verify_kind": "typo",
-                "note": "Change action to 'add_edit' and fill zh if real bitmap shows a defect",
+                "verify_kind": "format" if it.get("dark_bot_palette") else "typo",
+                "note": (
+                    "DARK_BOT_PALETTE: set action='add_edit' and fill readable zh/en to re-render starved black text"
+                    if it.get("dark_bot_palette")
+                    else "Change action to 'add_edit' and fill zh if real bitmap shows a defect"
+                ),
             })
     tmpl_out = out_dir / "proof_decisions_template.json"
     tmpl_out.write_text(json.dumps({
@@ -1784,6 +1840,7 @@ def cmd_proof_sheet(args: argparse.Namespace) -> None:
         "edits_to_confirm": sum(1 for x in proof_items if x["category"] == "EDIT"),
         "inserts_to_confirm": sum(1 for x in proof_items if x["category"] == "INSERT"),
         "low_ocr_to_confirm": sum(1 for x in proof_items if x["category"] == "LOW_OCR"),
+        "dark_bot_palette_to_confirm": sum(1 for x in proof_items if x.get("dark_bot_palette")),
         "sanity_samples": sum(1 for x in proof_items if x["category"] == "SANITY"),
         "proof_pages_count": len(proof_pages),
         "artifacts": {

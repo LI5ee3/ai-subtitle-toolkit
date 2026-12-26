@@ -33,6 +33,7 @@ from pgs_core import (
     FastPgs,
     analyze_pgs_color_range,
     batch_render_spec_lines,
+    bottom_mean_alpha,
     bottom_pixel_hash,
     build_pcs,
     build_pds,
@@ -63,6 +64,7 @@ from pgs_core import (
     parse_wds,
     partition_event_objs,
     quantize_spec_rgba,
+    same_bottom_dialogue,
     remap_pal_to_spec,
     render_objs_rgba,
     stage_short_path_for_tool,
@@ -672,26 +674,50 @@ def run_build(
             "bot_objs": bot_objs, "nonbot_objs": nonbot_objs,
         })
 
-    # 3. Group contiguous display sets with identical bottom dialogue strictly by pixel hash!
+    # 3. Group contiguous display sets with the same bottom dialogue (mirrors group_bottom_dialogues)
     bot_groups = []
-    for info in ds_parsed:
+    for idx_ds, info in enumerate(ds_parsed):
         if not info["bot_objs"]:
             continue
+        cur_end = ds_parsed[idx_ds + 1]["pts_sec"] if idx_ds + 1 < len(ds_parsed) else info["pts_sec"] + 1.0
         ph = bottom_pixel_hash(info["bot_objs"], info["pal"])
-        if bot_groups and bot_groups[-1]["pix_hash"] == ph and (info["pts_sec"] - bot_groups[-1]["last_sec"]) <= 0.15:
-            bot_groups[-1]["dis"].append(info["di"])
-            bot_groups[-1]["last_sec"] = info["pts_sec"]
+        is_same = False
+        if bot_groups and (info["pts_sec"] - bot_groups[-1]["end_sec"]) <= 0.15:
+            prev = bot_groups[-1]
+            is_same, prev_ya = same_bottom_dialogue(
+                prev["bot_objs"], prev["pal"], prev["pix_hash"],
+                info["bot_objs"], info["pal"], ph, prev_ya=prev.get("_rep_ya"),
+            )
+            prev["_rep_ya"] = prev_ya
+        if is_same:
+            prev = bot_groups[-1]
+            prev["dis"].append(info["di"])
+            prev["last_sec"] = info["pts_sec"]
+            prev["end_sec"] = max(prev["end_sec"], cur_end)
+            if ph != prev["pix_hash"]:
+                cur_alpha = bottom_mean_alpha(info["bot_objs"], info["pal"])
+                if cur_alpha > prev.get("_rep_alpha", 255.0) + 4.0:
+                    prev["bot_objs"] = info["bot_objs"]
+                    prev["pal"] = info["pal"]
+                    prev["pix_hash"] = ph
+                    prev["_rep_alpha"] = cur_alpha
+                    prev["_rep_ya"] = None
         else:
             bot_groups.append({
                 "gid": len(bot_groups),
                 "start_sec": info["pts_sec"],
                 "last_sec": info["pts_sec"],
+                "end_sec": cur_end,
                 "dis": [info["di"]],
                 "pix_hash": ph,
+                "bot_objs": info["bot_objs"],
+                "pal": info["pal"],
+                "_rep_alpha": bottom_mean_alpha(info["bot_objs"], info["pal"]),
+                "_rep_ya": None,
             })
     for g in bot_groups:
-        last_di = g["dis"][-1]
-        g["end_sec"] = ds_parsed[last_di + 1]["pts_sec"] if last_di + 1 < len(ds_parsed) else g["last_sec"] + 1.0
+        g.pop("_rep_alpha", None)
+        g.pop("_rep_ya", None)
 
     # 4. Resolve each edit to its exact bot_group (zero collisions allowed)
     di_to_edit: Dict[int, Tuple[int, dict]] = {}

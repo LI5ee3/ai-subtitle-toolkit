@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
 import subprocess
 import sys
 sys.dont_write_bytecode = True
@@ -238,6 +239,11 @@ def cmd_prepare(args: argparse.Namespace) -> None:
             elif cls in ("GLOBAL_SHIFT", "LINEAR_FPS"):
                 synced_out = scratch / f"synced{ext}"
                 sync_dir = scratch / "sync_run"
+                # Clean stale scratch sync artifacts so re-running `prepare` in the same scratch dir is idempotent
+                if sync_dir.exists():
+                    shutil.rmtree(sync_dir)
+                if synced_out.exists():
+                    synced_out.unlink()
                 s_args = [
                     "sync", "--subtitle", str(sub_p), "--reference", str(ref_p),
                     "--out", str(synced_out), "--out-dir", str(sync_dir), "--json",
@@ -540,7 +546,10 @@ def cmd_finalize(args: argparse.Namespace) -> None:
 
     strip_regions_p: Optional[Path] = None
     if args.strip_regions:
-        if args.strip_regions.strip().lower() == "auto":
+        sr_val = args.strip_regions.strip().lower()
+        if sr_val in ("none", "off", "false", "0"):
+            strip_regions_p = None
+        elif sr_val == "auto":
             cand_sr = Path(st["suggested_strip_regions"]) if st.get("suggested_strip_regions") else (scratch / "audit" / "suggested_strip_regions.json")
             if cand_sr.is_file():
                 strip_regions_p = cand_sr
@@ -788,7 +797,7 @@ def main() -> None:
     p2.add_argument("--merged", help="Path to merged_findings.json (auto-detected in scratch if omitted)")
     p2.add_argument("--proof-json", help="Path to proof_decisions.json (auto-detected in scratch/proof if omitted)")
     p2.add_argument("--audio-dir", help="Path to audio_batches_out/ (auto-detected in scratch/clips if omitted)")
-    p2.add_argument("--strip-regions", help="Path to strip_regions JSON, or 'auto' to use confirmed suggested_strip_regions.json")
+    p2.add_argument("--strip-regions", help="Path to strip_regions JSON, 'auto' to use confirmed suggested_strip_regions.json, or 'none' for no stripping")
     p2.add_argument("--strip-event-ids", default="", help="Comma-separated event IDs to strip")
     p2.add_argument("--recolor-mode", choices=["spec_black", "neutral_only", "none"], default="spec_black")
     p2.add_argument("--retypeset-mode", choices=["edits_only", "all_bottom_dialogue"], default="edits_only")
