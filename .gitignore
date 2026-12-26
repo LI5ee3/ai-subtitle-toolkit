@@ -1,0 +1,35 @@
+# Python bytecode / virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.pytest_cache/
+*.egg-info/
+
+# OS & editor artifacts
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+
+# Local scratch & media deliverables (never commit personal media/intermediates)
+scratch/
+*.mkv
+*.mp4
+*.m2ts
+*.ts
+*.mov
+*.mks
+*.sup
+*.srt
+*.ass
+*.ssa
+*.mp3
+*.wav
+*.png
+*.jpg
+*.jpeg
+*.webp

@@ -1,0 +1,8 @@
+# Core required Python packages
+numpy>=1.24.0
+Pillow>=10.0.0
+
+# Optional local accelerators (auto-detected by `python pgs_audit.py env --json`)
+# rapidocr-onnxruntime>=1.2.0   # Local 0-token ONNX OCR for SUP/PGS low-token `review` mode
+# proofpgs                      # Optional PGS validation & libpgs extraction accelerator
+# ffsubsync                     # Optional audio-only timeline sync fallback
