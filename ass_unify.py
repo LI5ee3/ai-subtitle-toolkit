@@ -47,6 +47,8 @@ from pgs_core import (
     parse_tc_or_sec,
     prescan_aligned_rows,
     read_ref_metadata,
+    resolve_target_rgb,
+    rgb_to_hex,
     sanitize_ass_text,
     select_spot_check_rows,
     spec_ass_style_line,
@@ -235,11 +237,11 @@ def detect_split_bilingual_pairs(
     return pairs
 
 
-def srt_to_ass_lines(srt_path: Path, play_x: int = 1920, play_y: int = 1080) -> List[str]:
+def srt_to_ass_lines(srt_path: Path, play_x: int = 1920, play_y: int = 1080, target_rgb: Optional[Tuple[int, int, int]] = None) -> List[str]:
     """Convert an .srt subtitle into canonical 方正粗圆_GBK spec .ass lines (YCbCr Matrix: None)."""
     txt = read_text_auto(srt_path)
     _, fs_en_s, _, _, _ = spec_ass_style_params(play_x, play_y)
-    out = build_spec_ass_header(play_x, play_y)
+    out = build_spec_ass_header(play_x, play_y, target_rgb=target_rgb)
     for block in re.split(r"\r?\n\r?\n+", txt.strip()):
         ls = [l.strip() for l in block.splitlines() if l.strip()]
         if len(ls) < 2:
@@ -674,6 +676,7 @@ def main() -> None:
     ap.add_argument("--strip-regex", action="append", default=[], help="Extra regex pattern(s) for fansub ads/credits")
     ap.add_argument("--edits", help="Optional JSON list of {line_num or start, new_text} replacements")
     ap.add_argument("--plan", help="Optional unified plan.json ({edits, inserts}) with audio_status verification")
+    ap.add_argument("--target-rgb", help="Target dialogue fill color ('sdr'=#E8E4E4, 'hdr'=#B6B2B2, or '#RRGGBB'; overrides plan.target_rgb)")
     ap.add_argument("--strict-audio", action="store_true", help="Hard-enforce audio verification on --plan")
     ap.add_argument("--export-batches", help="Export pure-text AI Agent review batches into this directory")
     ap.add_argument("--review-mode", choices=["review", "spot", "full"], default="review", help="Batch export mode: review (default: compact TSV 500 lines/batch + 0-token pre-scan), spot (1 tiny stratified spot TSV), full (legacy 120-line JSON)")
@@ -699,8 +702,15 @@ def main() -> None:
     if args.out_ass and in_p.resolve() == Path(args.out_ass).resolve():
         raise SystemExit("Refusing to overwrite input subtitle; --out must differ from --in.")
 
+    plan_doc = None
+    if args.plan:
+        plan_p = Path(args.plan)
+        plan_doc = json.loads(plan_p.read_text(encoding="utf-8-sig"))
+    target_rgb_spec = args.target_rgb or (plan_doc.get("target_rgb") if isinstance(plan_doc, dict) else None)
+    target_rgb = resolve_target_rgb(target_rgb_spec)
+
     is_srt = in_p.suffix.lower() == ".srt"
-    raw_lines = srt_to_ass_lines(in_p) if is_srt else read_text_auto(in_p).splitlines()
+    raw_lines = srt_to_ass_lines(in_p, target_rgb=target_rgb) if is_srt else read_text_auto(in_p).splitlines()
 
     # 1. Resolve PlayResX / PlayResY / WrapStyle FIRST so proportional font sizes are known everywhere
     play_x, play_y = 1920, 1080
@@ -715,7 +725,7 @@ def main() -> None:
             orig_wrap = int(ls.split(":", 1)[1].strip())
 
     fs_zh_s, fs_en_s, _, _, _ = spec_ass_style_params(play_x, play_y)
-    new_style_line = spec_ass_style_line(play_x, play_y)
+    new_style_line = spec_ass_style_line(play_x, play_y, target_rgb=target_rgb)
 
     allow_styles = {s.strip() for s in args.dialogue_styles.split(",") if s.strip()} if args.dialogue_styles else None
     deny_styles = {s.strip() for s in args.exclude_styles.split(",") if s.strip()} if args.exclude_styles else set()
@@ -755,10 +765,9 @@ def main() -> None:
             elif "start" in ed:
                 edits_by_start[str(ed["start"]).strip()] = _item_to_ass_text(ed)
 
-    if args.plan:
+    if plan_doc is not None:
         from pgs_patch import enforce_audio_verification
         plan_p = Path(args.plan)
-        plan_doc = json.loads(plan_p.read_text(encoding="utf-8-sig"))
         audio_summary = enforce_audio_verification(plan_doc, plan_path=plan_p, strict_audio=args.strict_audio, json_mode=args.json)
         for ed in plan_doc.get("edits", []):
             txt_new = _item_to_ass_text(ed)
@@ -1076,6 +1085,7 @@ def main() -> None:
             "out_ass": str(out_p.resolve()) if out_p else None,
             "play_res": [play_x, play_y],
             "font_sizes": [fs_zh_s, fs_en_s],
+            "target_rgb": rgb_to_hex(target_rgb),
             "stats": stats,
             "warnings": warnings,
             "semantic_tag_summary": semantic_tag_summary,

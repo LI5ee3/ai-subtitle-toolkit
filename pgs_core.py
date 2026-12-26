@@ -4,7 +4,8 @@ mixed-frame palette isolation, pixel-hash deduplication, and libass RGBA rendere
 Designed around the 方正粗圆_GBK subtitle specification:
 - Canvas baseline: 1920x1080 (auto-scaled proportionally for other 16:9 canvases)
 - Font: 方正粗圆_GBK (PostScript FZY4K--GBK1-0), Chinese 75 / Secondary 50 ({\fs50})
-- Fill: #E8E4E4 -> RGB (232,228,228) -> BT.709 (Y=213, Cr=130, Cb=128)
+- Fill: SDR `#E8E4E4` -> RGB (232,228,228) -> BT.709 (Y=213, Cr=130, Cb=128);
+        HDR/DV auto `#B6B2B2` -> RGB (182,178,178) -> BT.709 (Y=171, Cr=129, Cb=128, matching 4K UHD BD PGS)
 - Outline & Shadow: #000000 -> BT.709 (Y=16, Cr=128, Cb=128), Outline=2, Shadow=2, MarginV=10
 - libass rendering header ALWAYS sets `YCbCr Matrix: None` with `ass=...:alpha=1`.
 """
@@ -25,7 +26,8 @@ sys.dont_write_bytecode = True
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-TARGET_RGB = (232, 228, 228)  # #E8E4E4
+TARGET_RGB = (232, 228, 228)      # #E8E4E4 (SDR default, BT.709 Y=213)
+HDR_TARGET_RGB = (182, 178, 178)  # #B6B2B2 (HDR/DV auto, BT.709 Y=171, matching UHD Blu-ray PGS)
 STYLE_NAME = "统一对白"
 EXIT_OK = 0
 EXIT_BLOCKED = 2
@@ -277,7 +279,64 @@ def ycbcr709_to_rgb(y: int, cr: int, cb: int) -> Tuple[int, int, int]:
     return (r, g, b)
 
 
+def ycbcr709_to_rgb(y: int, cr: int, cb: int) -> Tuple[int, int, int]:
+    """Convert limited-range BT.709 (Y, Cr, Cb) back to sRGB 8-bit tuple."""
+    r = 1.16438356 * (y - 16) + 1.79274107 * (cr - 128)
+    g = 1.16438356 * (y - 16) - 0.21324861 * (cb - 128) - 0.53290933 * (cr - 128)
+    b = 1.16438356 * (y - 16) + 2.11240179 * (cb - 128)
+    return (
+        max(0, min(255, int(round(r)))),
+        max(0, min(255, int(round(g)))),
+        max(0, min(255, int(round(b)))),
+    )
+
+
+def rgb_to_hex(rgb: Tuple[int, int, int]) -> str:
+    return f"#{rgb[0]:02X}{rgb[1]:02X}{rgb[2]:02X}"
+
+
+def rgb_to_ass_bgr(rgb: Tuple[int, int, int]) -> str:
+    return f"&H00{rgb[2]:02X}{rgb[1]:02X}{rgb[0]:02X}"
+
+
+def resolve_target_rgb(spec: Any = None, is_hdr: bool = False) -> Tuple[int, int, int]:
+    """Resolve target dialogue fill color from preset ('auto'|'sdr'|'hdr'|'uhd'|'dv'), '#RRGGBB', or [R,G,B]."""
+    if spec is None:
+        return HDR_TARGET_RGB if is_hdr else TARGET_RGB
+    if isinstance(spec, (list, tuple)) and len(spec) == 3:
+        return tuple(max(0, min(255, int(v))) for v in spec)  # type: ignore[return-value]
+    s = str(spec).strip().lower()
+    if not s or s == "auto":
+        return HDR_TARGET_RGB if is_hdr else TARGET_RGB
+    if s == "sdr":
+        return TARGET_RGB
+    if s in ("hdr", "uhd", "dv", "dolby_vision"):
+        return HDR_TARGET_RGB
+    m = re.fullmatch(r"#?([0-9a-f]{6})", s)
+    if m:
+        hx = m.group(1)
+        return (int(hx[0:2], 16), int(hx[2:4], 16), int(hx[4:6], 16))
+    raise ValueError(f"Unsupported target_rgb specification: {spec!r} (expected auto|sdr|hdr|#RRGGBB)")
+
+
+def detect_video_hdr(v_streams: Sequence[dict]) -> Tuple[bool, str]:
+    """Detect HDR10 / HDR10+ / HLG / Dolby Vision (including DV Profile 5 without transfer tag)."""
+    for v in v_streams:
+        xfer = str(v.get("color_transfer") or "").strip().lower()
+        if xfer in ("smpte2084", "arib-std-b67"):
+            return True, xfer
+        raw_sd = list(v.get("side_data") or []) + [
+            d.get("side_data_type") if isinstance(d, dict) else d for d in (v.get("side_data_list") or [])
+        ]
+        for sd in raw_sd:
+            sdl = str(sd or "").lower()
+            if any(k in sdl for k in ("dovi", "dolby vision", "hdr dynamic", "mastering display", "content light level")):
+                return True, str(sd)
+    return False, "sdr"
+
+
 TARGET_Y, TARGET_CR, TARGET_CB = rgb_to_ycbcr709(*TARGET_RGB)  # (213, 130, 128)
+HDR_TARGET_Y, HDR_TARGET_CR, HDR_TARGET_CB = rgb_to_ycbcr709(*HDR_TARGET_RGB)  # (170, 130, 128)
 
 
 # ------------------ Environment helpers ------------------
@@ -1461,10 +1520,13 @@ def probe_media_streams(video: str | Path, timeout: Optional[int] = None) -> dic
                 "default": bool(disp.get("default")), "forced": bool(disp.get("forced")),
                 "hearing_impaired": bool(disp.get("hearing_impaired")),
             })
+    is_hdr, hdr_reason = detect_video_hdr(v_streams)
     return {
         "info": info,
         "stderr": r.stderr,
         "duration_sec": round(float(info.get("format", {}).get("duration", 0)), 3),
+        "is_hdr": is_hdr,
+        "hdr_reason": hdr_reason,
         "video": v_streams,
         "audio": a_streams,
         "subtitle": s_streams,
@@ -1706,6 +1768,34 @@ def bottom_used_y_max(
     return max(ys) if ys else None
 
 
+def is_stylized_chromatic_fill(
+    objs: Sequence[Tuple[dict, dict]],
+    pal: Dict[int, Tuple[int, int, int, int]],
+    chroma_thr: int = 16,
+    min_ratio: float = 0.55,
+) -> bool:
+    """Return True if an object's bright opaque interior fill (Y>=70, A>=200) is predominantly
+    saturated chromatic (>55% of bright pixels have max(|Cr-128|,|Cb-128|) > 16).
+    Protects stylized colored-fill lyrics/signs sitting inside the bottom dialogue box
+    (e.g. rainbow/flame/gold/ice end-credit lyrics) from being crushed into grayscale/black,
+    while still allowing ordinary neutral-fill dialogue with colored outlines to be unified."""
+    neut_px = 0
+    chrom_px = 0
+    for _, od in objs:
+        g = decode_rle_grid(od["rle"], od["w"], od["h"])
+        vals, cnts = np.unique(g, return_counts=True)
+        for v, c in zip(vals.tolist(), cnts.tolist()):
+            ent = pal.get(v)
+            if not ent or ent[3] < 200 or ent[0] < 70:
+                continue
+            if max(abs(int(ent[1]) - 128), abs(int(ent[2]) - 128)) <= chroma_thr:
+                neut_px += int(c)
+            else:
+                chrom_px += int(c)
+    tot = neut_px + chrom_px
+    return tot > 50 and (chrom_px / float(tot)) >= min_ratio
+
+
 def same_bottom_dialogue(
     prev_objs: Sequence[Tuple[dict, dict]],
     prev_pal: Dict[int, Tuple[int, int, int, int]],
@@ -1793,32 +1883,43 @@ def nonbot_pixel_hash(nonbot_objs: Sequence[Tuple[dict, dict]], pal: Dict[int, T
 
 
 # ------------------ Lossless color remapping & palette isolation ------------------
-def remap_entry_to_spec_black(y: int, cr: int, cb: int, a: int, y_max: int = 222) -> Tuple[int, int, int, int]:
-    """Map neutral OR colored-outline dialogue palette entry to #E8E4E4 fill + pure black outline."""
+def remap_entry_to_spec_black(
+    y: int,
+    cr: int,
+    cb: int,
+    a: int,
+    y_max: int = 222,
+    target_ycbcr: Optional[Tuple[int, int, int]] = None,
+) -> Tuple[int, int, int, int]:
+    """Map neutral OR colored-outline dialogue palette entry to target warm-gray fill + pure black outline."""
     if a == 0:
         return (16, 128, 128, 0)
+    ty, tcr, tcb = target_ycbcr if target_ycbcr is not None else (TARGET_Y, TARGET_CR, TARGET_CB)
     sat = ((cr - 128) ** 2 + (cb - 128) ** 2) ** 0.5
     if sat <= 10.0:
         t = max(0.0, min(1.0, (y - 16.0) / max(1.0, y_max - 16.0)))
-        ny = int(round(16 + t * (TARGET_Y - 16)))
-        ncr = int(round(128 + t * (TARGET_CR - 128)))
-        return (ny, ncr, 128, a)
+        ny = int(round(16 + t * (ty - 16)))
+        ncr = int(round(128 + t * (tcr - 128)))
+        ncb = int(round(128 + t * (tcb - 128)))
+        return (ny, ncr, ncb, a)
     # Chromatic outline/glow -> pure black outline while preserving fill transition
     t_white = max(0.0, min(1.0, (y - 150.0) / max(1.0, y_max - 150.0))) * max(0.0, 1.0 - sat / 65.0)
-    ny = int(round(16 + t_white * (TARGET_Y - 16)))
-    ncr = int(round(128 + t_white * (TARGET_CR - 128)))
+    ny = int(round(16 + t_white * (ty - 16)))
+    ncr = int(round(128 + t_white * (tcr - 128)))
+    ncb = int(round(128 + t_white * (tcb - 128)))
     na = a
     if a < 180 and t_white < 0.05:
         na = int(round(a * (0.45 + 0.55 * (a / 180.0))))
-    return (ny, ncr, 128, na)
+    return (ny, ncr, ncb, na)
 
 
 def remap_pal_to_spec(
     pal: Dict[int, Tuple[int, int, int, int]],
     mode: str = "spec_black",
     used_ids: Optional[Sequence[int]] = None,
+    target_rgb: Optional[Tuple[int, int, int]] = None,
 ) -> Dict[int, Tuple[int, int, int, int]]:
-    """Remap dialogue palette entries to #E8E4E4 + pure black.
+    """Remap dialogue palette entries to target fill (#E8E4E4 SDR / #B6B2B2 HDR) + pure black.
     mode='spec_black'  : unifies white, TV.601 darkened neutral, AND colored protagonist outlines.
     mode='neutral_only': lifts/calibrates neutral ramp only (leaves chromatic entries unchanged).
     mode='none'        : returns palette copy unchanged.
@@ -1827,6 +1928,8 @@ def remap_pal_to_spec(
     """
     if mode == "none":
         return dict(pal)
+    rgb = resolve_target_rgb(target_rgb) if target_rgb is not None else TARGET_RGB
+    ty, tcr, tcb = rgb_to_ycbcr709(*rgb)
     used_set = set(used_ids) if used_ids is not None else None
     neutral_ys = [
         y for eid, (y, cr, cb, a) in pal.items()
@@ -1836,7 +1939,8 @@ def remap_pal_to_spec(
     if not neutral_ys and used_set is not None:
         neutral_ys = [y for _, (y, cr, cb, a) in pal.items() if a >= 200 and abs(cr - 128) <= 8 and abs(cb - 128) <= 8]
     y_max = max(neutral_ys) if neutral_ys else 222
-    if y_max < 170:
+    y_floor = min(170, max(120, ty - 5))
+    if y_max < y_floor:
         y_max = 199 if mode == "neutral_only" else 222
     out: Dict[int, Tuple[int, int, int, int]] = {}
     for eid, (y, cr, cb, a) in pal.items():
@@ -1846,11 +1950,16 @@ def remap_pal_to_spec(
         if mode == "neutral_only":
             if abs(cr - 128) <= 6 and abs(cb - 128) <= 6:
                 t = max(0.0, min(1.0, (y - 16.0) / max(1.0, y_max - 16.0)))
-                out[eid] = (int(round(16 + t * (TARGET_Y - 16))), int(round(128 + t * (TARGET_CR - 128))), 128, a)
+                out[eid] = (
+                    int(round(16 + t * (ty - 16))),
+                    int(round(128 + t * (tcr - 128))),
+                    int(round(128 + t * (tcb - 128))),
+                    a,
+                )
             else:
                 out[eid] = (y, cr, cb, a)
         else:
-            out[eid] = remap_entry_to_spec_black(y, cr, cb, a, y_max)
+            out[eid] = remap_entry_to_spec_black(y, cr, cb, a, y_max, target_ycbcr=(ty, tcr, tcb))
     return out
 
 
@@ -1860,15 +1969,17 @@ def spec_ass_style_params(cw: int = 1920, ch: int = 1080) -> Tuple[str, str, str
     return fmt_num(75.0 * sy), fmt_num(50.0 * sy), fmt_num(2.0 * sy), int(round(10.0 * sx)), int(round(10.0 * sy))
 
 
-def spec_ass_style_line(cw: int = 1920, ch: int = 1080) -> str:
+def spec_ass_style_line(cw: int = 1920, ch: int = 1080, target_rgb: Optional[Tuple[int, int, int]] = None) -> str:
     fs_zh_s, _, bord_s, mx, my = spec_ass_style_params(cw, ch)
+    rgb = resolve_target_rgb(target_rgb) if target_rgb is not None else TARGET_RGB
+    pri_bgr = rgb_to_ass_bgr(rgb)
     return (
-        f"Style: {STYLE_NAME},方正粗圆_GBK,{fs_zh_s},&H00E4E4E8,&H000000FF,&H00000000,&H00000000,"
+        f"Style: {STYLE_NAME},方正粗圆_GBK,{fs_zh_s},{pri_bgr},&H000000FF,&H00000000,&H00000000,"
         f"0,0,0,0,100,100,0,0,1,{bord_s},{bord_s},2,{mx},{mx},{my},1"
     )
 
 
-def build_spec_ass_header(cw: int = 1920, ch: int = 1080) -> List[str]:
+def build_spec_ass_header(cw: int = 1920, ch: int = 1080, target_rgb: Optional[Tuple[int, int, int]] = None) -> List[str]:
     """Canonical `[Script Info]` + `[V4+ Styles]` + `[Events]` header with `YCbCr Matrix: None`."""
     return [
         "[Script Info]",
@@ -1883,7 +1994,7 @@ def build_spec_ass_header(cw: int = 1920, ch: int = 1080) -> List[str]:
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
         "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
         "Alignment, MarginL, MarginR, MarginV, Encoding",
-        spec_ass_style_line(cw, ch),
+        spec_ass_style_line(cw, ch, target_rgb=target_rgb),
         "",
         "[Events]",
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
@@ -1897,6 +2008,7 @@ def batch_render_spec_lines(
     font_dir: Optional[str] = None,
     canvas: Tuple[int, int] = (1920, 1080),
     chunk_size: int = 160,
+    target_rgb: Optional[Tuple[int, int, int]] = None,
 ) -> Dict[str, Tuple[int, int, int, int, np.ndarray]]:
     """Render replacement/retypeset/inserted dialogue lines via chunked ffmpeg+libass rawvideo RGBA pipe
     (YCbCr Matrix: None & alpha=1, zero temp PNG disk I/O).
@@ -1909,7 +2021,7 @@ def batch_render_spec_lines(
     fdir = font_dir or find_default_font_dir()
     cw, ch = canvas
     _, fs_en_s, _, _, _ = spec_ass_style_params(cw, ch)
-    header_lines = build_spec_ass_header(cw, ch)
+    header_lines = build_spec_ass_header(cw, ch, target_rgb=target_rgb)
 
     fd = escape_ffmpeg_filter_path(fdir)
     ffmpeg_bin = find_ffmpeg(need_libass=True)
@@ -1977,15 +2089,18 @@ def quantize_spec_rgba(
     crop: np.ndarray,
     slot_pool: Optional[Tuple[int, List[int]]] = None,
     readonly_pal: Optional[Dict[int, Tuple[int, int, int, int]]] = None,
+    target_rgb: Optional[Tuple[int, int, int]] = None,
 ) -> Tuple[Dict[int, Tuple[int, int, int, int]], bytes]:
     """Quantize spec-rendered RGBA crop into crisp 128-entry warm-gray/black PGS palette + RLE.
     When `slot_pool` has very few free slots (< 8) on dense mixed frames, allocates key black/white
     anchors first and supplements with read-only matching entries from `readonly_pal` instead of failing.
     """
     h, w, _ = crop.shape
+    rgb = resolve_target_rgb(target_rgb) if target_rgb is not None else TARGET_RGB
+    ty_t, tcr_t, tcb_t = rgb_to_ycbcr709(*rgb)
     alpha = crop[:, :, 3].astype(np.float32)
     lum = 0.2126 * crop[:, :, 0] + 0.7152 * crop[:, :, 1] + 0.0722 * crop[:, :, 2]
-    target_lum = 0.2126 * TARGET_RGB[0] + 0.7152 * TARGET_RGB[1] + 0.0722 * TARGET_RGB[2]
+    target_lum = max(1.0, 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2])
 
     if slot_pool is None:
         trans_id = 0
@@ -1996,18 +2111,18 @@ def quantize_spec_rgba(
         trans_id, avail = slot_pool
         k_tot = min(len(avail), 96)
         if k_tot < 8:
-            # Starved mixed frame: allocate free slots to white fill / black outline anchors first,
+            # Starved mixed frame: allocate free slots to fill / black outline anchors first,
             # then map pixels against (allocated new entries + read-only non-bottom palette entries).
             pal_new: Dict[int, Tuple[int, int, int, int]] = {}
             if readonly_pal is None or trans_id not in readonly_pal:
                 pal_new[trans_id] = (16, 128, 128, 0)
             anchors = [
-                (TARGET_Y, TARGET_CR, TARGET_CB, 255),
+                (ty_t, tcr_t, tcb_t, 255),
                 (16, 128, 128, 255),
-                (int(round(16 + 0.55 * (TARGET_Y - 16))), 129, 128, 255),
+                (int(round(16 + 0.55 * (ty_t - 16))), int(round(128 + 0.55 * (tcr_t - 128))), 128, 255),
                 (16, 128, 128, 140),
-                (int(round(16 + 0.80 * (TARGET_Y - 16))), TARGET_CR, 128, 255),
-                (int(round(16 + 0.30 * (TARGET_Y - 16))), 128, 128, 255),
+                (int(round(16 + 0.80 * (ty_t - 16))), tcr_t, tcb_t, 255),
+                (int(round(16 + 0.30 * (ty_t - 16))), 128, 128, 255),
                 (16, 128, 128, 70),
             ]
             for eid, val in zip(avail, anchors):
@@ -2028,8 +2143,9 @@ def quantize_spec_rgba(
             if bool(np.any(mask_vis)):
                 t_lit = np.clip((lum[mask_vis] / target_lum) * (alpha[mask_vis] / 255.0), 0.0, 1.0)
                 is_lit = lum[mask_vis] > 10.0
-                ty = np.where(is_lit, 16.0 + t_lit * (TARGET_Y - 16.0), 16.0)
-                tcr = np.where(is_lit, 128.0 + t_lit * (TARGET_CR - 128.0), 128.0)
+                ty = np.where(is_lit, 16.0 + t_lit * (ty_t - 16.0), 16.0)
+                tcr = np.where(is_lit, 128.0 + t_lit * (tcr_t - 128.0), 128.0)
+                tcb = np.where(is_lit, 128.0 + t_lit * (tcb_t - 128.0), 128.0)
                 ta = np.where(is_lit, 255.0, alpha[mask_vis])
                 # Vectorized nearest match in chunks to bound peak memory
                 vis_out = np.empty(ty.shape[0], dtype=np.uint8)
@@ -2037,7 +2153,7 @@ def quantize_spec_rgba(
                     c1 = c0 + 4096
                     dy = ty[c0:c1, None] - p_y[None, :]
                     dcr = tcr[c0:c1, None] - p_cr[None, :]
-                    dcb = 128.0 - p_cb[None, :]
+                    dcb = tcb[c0:c1, None] - p_cb[None, :]
                     da = ta[c0:c1, None] - p_a[None, :]
                     dist = dy * dy + da * da + 4.0 * (dcr * dcr + dcb * dcb)
                     vis_out[c0:c1] = p_ids[np.argmin(dist, axis=1)]
@@ -2054,9 +2170,9 @@ def quantize_spec_rgba(
     for i, eid in enumerate(l_ids):
         t = i / max(1, n_l - 1)
         pal[eid] = (
-            int(round(16 + t * (TARGET_Y - 16))),
-            int(round(128 + t * (TARGET_CR - 128))),
-            int(round(128 + t * (TARGET_CB - 128))),
+            int(round(16 + t * (ty_t - 16))),
+            int(round(128 + t * (tcr_t - 128))),
+            int(round(128 + t * (tcb_t - 128))),
             255,
         )
 
@@ -2271,6 +2387,7 @@ def isolate_mixed_palette_and_patch_bottom(
     orig_pal: Dict[int, Tuple[int, int, int, int]],
     recolor_mode: str = "spec_black",
     edited_rgba: Optional[Tuple[int, int, int, int, np.ndarray]] = None,
+    target_rgb: Optional[Tuple[int, int, int]] = None,
 ) -> Tuple[Dict[int, Tuple[int, int, int, int]], List[Tuple[dict, dict]], List[bool]]:
     """Keep 100% of non-bottom object pixels & colors bit-identical while patching bottom dialogue
     via isolated palette entries (supports both lossless PDS remap and libass RGBA replacement).
@@ -2294,7 +2411,7 @@ def isolate_mixed_palette_and_patch_bottom(
 
     if edited_rgba is not None:
         x1, y1, w, h, crop = edited_rgba
-        dlg_pal, dlg_rle = quantize_spec_rgba(crop, slot_pool=(trans_id, free_slots), readonly_pal=new_pal)
+        dlg_pal, dlg_rle = quantize_spec_rgba(crop, slot_pool=(trans_id, free_slots), readonly_pal=new_pal, target_rgb=target_rgb)
         new_pal.update(dlg_pal)
         new_bot = [({"id": 0, "wid": 1, "flag": 0, "x": x1, "y": y1, "crop": None}, {"id": 0, "w": w, "h": h, "rle": dlg_rle})]
         objs = list(nonbot_objs) + new_bot
@@ -2311,7 +2428,7 @@ def isolate_mixed_palette_and_patch_bottom(
             bot_counts[int(v)] = bot_counts.get(int(v), 0) + int(cnt)
     bot_used = set(bot_counts.keys())
     bot_only_pal = {eid: orig_pal[eid] for eid in bot_used if eid in orig_pal}
-    remapped_full = remap_pal_to_spec(bot_only_pal, mode=recolor_mode)
+    remapped_full = remap_pal_to_spec(bot_only_pal, mode=recolor_mode, target_rgb=target_rgb)
 
     # Prioritize dominant bottom dialogue entries (text fill & opaque outline) by pixel count descending
     # so dense mixed frames never exhaust free slots on rare low-alpha edge indices.
@@ -2482,7 +2599,7 @@ def analyze_pgs_color_range(
     if is_hdr_video and cls == "SDR_BRIGHT_WHITE":
         warning = (
             f"Video is HDR ({video_transfer}) while PGS is peak-white SDR (Y_p50={y_p50}); "
-            f"calibrating to #E8E4E4 (Y=213) is recommended to reduce glare."
+            f"calibrating to HDR #B6B2B2 (Y={HDR_TARGET_Y}) is recommended to reduce glare."
         )
 
     return {

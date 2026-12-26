@@ -31,6 +31,8 @@ from pgs_core import (
     emit_agent_json,
     ensure_utf8_console,
     fail_agent,
+    resolve_target_rgb,
+    rgb_to_hex,
     sha256_file,
     win_long_path,
 )
@@ -132,6 +134,8 @@ def cmd_prepare(args: argparse.Namespace) -> None:
         probe_summary = {
             "duration_sec": f0.get("duration_sec"),
             "fps": video_fps,
+            "is_hdr": bool(f0.get("is_hdr", False)),
+            "hdr_reason": f0.get("hdr_reason"),
             "source_audio_lang": source_audio_lang,
             "recommended_audio_index": recs.get("recommended_audio_index"),
             "recommended_ref_stream": recs.get("recommended_ref_stream"),
@@ -504,6 +508,10 @@ def cmd_prepare(args: argparse.Namespace) -> None:
         "elapsed_sec": round(time.time() - t0, 2),
         "path_type": path_type,
         "pipeline_state": str(state_path),
+        "video_hdr": (
+            {"is_hdr": bool(probe_summary.get("is_hdr")), "hdr_reason": probe_summary.get("hdr_reason")}
+            if probe_summary else None
+        ),
         "extracted": extracted_notes,
         "sync": sync_summary,
         "audit": audit_compact,
@@ -556,6 +564,10 @@ def cmd_finalize(args: argparse.Namespace) -> None:
         else:
             strip_regions_p = Path(args.strip_regions).resolve()
 
+    is_hdr_video = bool((st.get("probe") or {}).get("is_hdr", False))
+    brightness_arg = str(args.brightness or "auto").strip()
+    target_rgb_hex = rgb_to_hex(resolve_target_rgb(brightness_arg, is_hdr=is_hdr_video))
+
     build_plan_res = None
     if plan_p is None:
         if merged_p is None:
@@ -580,6 +592,7 @@ def cmd_finalize(args: argparse.Namespace) -> None:
             "build-plan", "--merged", str(merged_p), "--out", str(plan_p),
             "--recolor-mode", args.recolor_mode,
             "--retypeset-mode", args.retypeset_mode,
+            "--target-rgb", target_rgb_hex,
             "--json",
         ]
         if proof_p is not None:
@@ -599,6 +612,19 @@ def cmd_finalize(args: argparse.Namespace) -> None:
         if rc_bp != 0:
             fail_agent(args.json, bp_res.get("error_code") or "BUILD_PLAN_FAILED", bp_res.get("message") or bp_err[:400], details=bp_res, exit_code=rc_bp)
         build_plan_res = bp_res
+    else:
+        plan_obj = json.loads(plan_p.read_text(encoding="utf-8-sig"))
+        if brightness_arg.lower() != "auto":
+            if plan_obj.get("target_rgb") != target_rgb_hex:
+                plan_obj["target_rgb"] = target_rgb_hex
+                plan_p = scratch / "plan_effective.json"
+                plan_p.write_text(json.dumps(plan_obj, ensure_ascii=False, indent=2), encoding="utf-8")
+        elif plan_obj.get("target_rgb"):
+            target_rgb_hex = rgb_to_hex(resolve_target_rgb(plan_obj["target_rgb"], is_hdr=is_hdr_video))
+        elif is_hdr_video:
+            plan_obj["target_rgb"] = target_rgb_hex
+            plan_p = scratch / "plan_effective.json"
+            plan_p.write_text(json.dumps(plan_obj, ensure_ascii=False, indent=2), encoding="utf-8")
 
     if path_type == "path_a_sup":
         build_in_sup = Path(st.get("build_in_sup") or active_sub).resolve()
@@ -654,6 +680,8 @@ def cmd_finalize(args: argparse.Namespace) -> None:
             "status": b_res.get("status", "PASS"),
             "elapsed_sec": round(time.time() - t0, 2),
             "path_type": path_type,
+            "is_hdr": is_hdr_video,
+            "target_rgb": target_rgb_hex,
             "deliverable": str(out_p),
             "size_bytes": Path(win_long_path(out_p)).stat().st_size,
             "sha256": sha256_file(out_p),
@@ -688,7 +716,7 @@ def cmd_finalize(args: argparse.Namespace) -> None:
         want_sup = bool(args.to_sup) or out_p.suffix.lower() == ".sup"
         ass_out = (scratch / f"{out_p.stem}.ass") if want_sup else out_p
         ass_flags = st.get("ass_flags") or {}
-        au_args = ["--in", str(active_sub), "--out", str(ass_out), "--plan", str(plan_p), "--verify", "--json"]
+        au_args = ["--in", str(active_sub), "--out", str(ass_out), "--plan", str(plan_p), "--target-rgb", target_rgb_hex, "--verify", "--json"]
         if ass_flags.get("strip_ads"):
             au_args.append("--strip-ads")
         if ass_flags.get("detect_split_bilingual"):
@@ -727,6 +755,8 @@ def cmd_finalize(args: argparse.Namespace) -> None:
             "status": "PASS",
             "elapsed_sec": round(time.time() - t0, 2),
             "path_type": path_type,
+            "is_hdr": is_hdr_video,
+            "target_rgb": target_rgb_hex,
             "deliverable": str(out_p),
             "ass_intermediate": str(ass_out) if want_sup else None,
             "size_bytes": Path(win_long_path(out_p)).stat().st_size,
@@ -800,6 +830,7 @@ def main() -> None:
     p2.add_argument("--strip-regions", help="Path to strip_regions JSON, 'auto' to use confirmed suggested_strip_regions.json, or 'none' for no stripping")
     p2.add_argument("--strip-event-ids", default="", help="Comma-separated event IDs to strip")
     p2.add_argument("--recolor-mode", choices=["spec_black", "neutral_only", "none"], default="spec_black")
+    p2.add_argument("--brightness", default="auto", help="Subtitle fill brightness: 'auto' (HDR/DV -> #B6B2B2 Y=170, SDR -> #E8E4E4 Y=213), 'sdr', 'hdr', or '#RRGGBB'")
     p2.add_argument("--retypeset-mode", choices=["edits_only", "all_bottom_dialogue"], default="edits_only")
     p2.add_argument("--retypeset-source", help="Verified .srt/.ass source when retypeset-mode=all_bottom_dialogue")
     p2.add_argument("--retime-json", help="Optional retime JSON")

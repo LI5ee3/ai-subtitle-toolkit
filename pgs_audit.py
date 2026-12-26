@@ -85,6 +85,8 @@ from pgs_core import (
     probe_media_streams,
     read_ref_metadata,
     render_objs_rgba,
+    resolve_target_rgb,
+    rgb_to_hex,
     same_bottom_dialogue,
     select_spot_check_rows,
     write_compact_tsv_batches,
@@ -272,6 +274,8 @@ def cmd_probe(args: argparse.Namespace) -> None:
             "file": vf.name,
             "path": str(vf.resolve()),
             "duration_sec": pr["duration_sec"],
+            "is_hdr": pr["is_hdr"],
+            "hdr_reason": pr["hdr_reason"],
             "warnings": [l for l in pr["stderr"].splitlines() if l.strip()],
             "recommendations": recs,
             "video": v_streams,
@@ -2847,6 +2851,8 @@ def cmd_build_plan(args: argparse.Namespace) -> None:
     strip_regions = json.loads(Path(args.strip_regions).read_text(encoding="utf-8-sig")) if args.strip_regions else []
     strip_ids = [int(x) for x in args.strip_event_ids.split(",") if x.strip()] if args.strip_event_ids else []
     rt_mode = str(getattr(args, "retypeset_mode", "edits_only") or "edits_only").strip().lower()
+    target_rgb_raw = getattr(args, "target_rgb", None)
+    target_rgb_hex = rgb_to_hex(resolve_target_rgb(target_rgb_raw)) if target_rgb_raw else None
     plan: dict = {
         "recolor_mode": args.recolor_mode,
         "retypeset_mode": rt_mode,
@@ -2855,6 +2861,8 @@ def cmd_build_plan(args: argparse.Namespace) -> None:
         "edits": final_edits,
         "inserts": final_inserts,
     }
+    if target_rgb_hex is not None:
+        plan["target_rgb"] = target_rgb_hex
     if getattr(args, "retypeset_source", None):
         plan["retypeset_source"] = str(Path(args.retypeset_source).resolve())
     cal_box = mf.get("calibrated_dialogue_box")
@@ -2878,6 +2886,7 @@ def cmd_build_plan(args: argparse.Namespace) -> None:
         "dropped_inserts_count": len(dropped_inserts),
         "audio_files_loaded": len(audio_files),
         "recolor_mode": args.recolor_mode,
+        "target_rgb": plan.get("target_rgb"),
         "retypeset_mode": rt_mode,
         "retypeset_source": plan.get("retypeset_source"),
         "dialogue_box": plan.get("dialogue_box"),
@@ -3569,6 +3578,7 @@ def main() -> None:
     p_bp.add_argument("--audio-inputs", nargs="*", help="Optional explicit verified audio JSON files")
     p_bp.add_argument("--out", required=True, help="Output plan.json path")
     p_bp.add_argument("--recolor-mode", choices=["spec_black", "neutral_only", "none"], default="spec_black", help="Default palette unification mode (default spec_black)")
+    p_bp.add_argument("--target-rgb", help="Target fill color ('sdr'=#E8E4E4, 'hdr'=#B6B2B2, or '#RRGGBB')")
     p_bp.add_argument("--strip-regions", help="Optional JSON file containing strip_regions array")
     p_bp.add_argument("--strip-event-ids", default="", help="Optional comma-separated event IDs to strip")
     p_bp.add_argument("--retime-json", help="Optional JSON file containing retime config ({scale, offset_ms} or {segments})")

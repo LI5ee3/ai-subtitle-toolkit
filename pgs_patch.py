@@ -50,6 +50,7 @@ from pgs_core import (
     find_mkvmerge,
     fmt_tc,
     group_bottom_dialogues,
+    is_stylized_chromatic_fill,
     isolate_mixed_palette_and_patch_bottom,
     item_requires_audio,
     load_ui_font,
@@ -68,9 +69,13 @@ from pgs_core import (
     same_bottom_dialogue,
     remap_pal_to_spec,
     render_objs_rgba,
+    resolve_target_rgb,
+    rgb_to_hex,
+    rgb_to_ycbcr709,
     stage_short_path_for_tool,
     strict_validate_sup,
     win_long_path,
+    ycbcr709_to_rgb,
 )
 
 import numpy as np
@@ -415,6 +420,7 @@ def run_check_plan(
     box_cfg = dict(DEFAULT_DIALOGUE_BOX)
     box_cfg.update(plan.get("dialogue_box", {}))
     recolor_mode = plan.get("recolor_mode", "spec_black")
+    target_rgb = resolve_target_rgb(plan.get("target_rgb"))
     retypeset_mode = _normalize_retypeset_mode(plan)
     edits = plan.get("edits", [])
     inserts = plan.get("inserts", [])
@@ -538,6 +544,7 @@ def run_check_plan(
         "error_code": None if ok else "PLAN_VALIDATION_FAILED",
         "elapsed_sec": round(time.time() - t0, 2),
         "in_sup": str(in_sup.resolve()),
+        "target_rgb": rgb_to_hex(target_rgb),
         "retypeset_mode": retypeset_mode,
         "retypeset_matched_groups": rt_matched_count,
         "retypeset_uncovered_groups": len(rt_uncovered),
@@ -589,6 +596,7 @@ def run_build(
     box_cfg = dict(DEFAULT_DIALOGUE_BOX)
     box_cfg.update(plan.get("dialogue_box", {}))
     recolor_mode = plan.get("recolor_mode", "spec_black")
+    target_rgb = resolve_target_rgb(plan.get("target_rgb"))
     retypeset_mode = _normalize_retypeset_mode(plan)
     strip_regions = plan.get("strip_regions", [])
     strip_event_ids = set(plan.get("strip_event_ids", []))
@@ -785,7 +793,7 @@ def run_build(
             "en": ins.get("en", ""),
             "ass_text": ins.get("ass_text"),
         })
-    rendered = batch_render_spec_lines(render_jobs, work_dir / "libass_tmp", font_dir=font_dir, canvas=canvas)
+    rendered = batch_render_spec_lines(render_jobs, work_dir / "libass_tmp", font_dir=font_dir, canvas=canvas, target_rgb=target_rgb)
 
     # 5. Emit chronologically with clean Epoch transitions + interleaved inserts
     inserts_indexed = sorted(
@@ -803,6 +811,7 @@ def run_build(
     stats = {
         "verbatim_nonbot": 0,
         "lossless_pure_bot_pds": 0,
+        "protected_colored_bot_fx": 0,
         "mixed_bot_patched": 0,
         "text_edited_frames": 0,
         "retypeset_frames": 0,
@@ -828,7 +837,7 @@ def run_build(
                 comp_num += 1
                 last_visible = False
             x1, y1, w, h, crop = rendered[f"ins_{idx}"]
-            pal_i, rle_i = quantize_spec_rgba(crop)
+            pal_i, rle_i = quantize_spec_rgba(crop, target_rgb=target_rgb)
             objs_i = [({"id": 0, "wid": 0, "flag": 0, "x": x1, "y": y1, "crop": None}, {"id": 0, "w": w, "h": h, "rle": rle_i})]
             ds_b, wins = emit_epoch_start_ds(st_tick, max(0, st_tick - 90), fr_code, comp_num, 0, pal_i, objs_i, canvas=canvas)
             out_bytes.extend(ds_b)
@@ -918,12 +927,12 @@ def run_build(
             ed_rgba = rendered[f"edit_{ed_pair[0]}"] if ed_pair is not None else rendered[f"rt_{rt_gid}"]
             if not has_nonbot:
                 x1, y1, w, h, crop = ed_rgba
-                pal_new, rle_new = quantize_spec_rgba(crop)
+                pal_new, rle_new = quantize_spec_rgba(crop, target_rgb=target_rgb)
                 objs_new = [({"id": 0, "wid": 0, "flag": 0, "x": x1, "y": y1, "crop": None}, {"id": 0, "w": w, "h": h, "rle": rle_new})]
                 flags = [True]
             else:
                 pal_new, objs_new, flags = isolate_mixed_palette_and_patch_bottom(
-                    info["nonbot_objs"], info["bot_objs"], info["pal"], recolor_mode=recolor_mode, edited_rgba=ed_rgba
+                    info["nonbot_objs"], info["bot_objs"], info["pal"], recolor_mode=recolor_mode, edited_rgba=ed_rgba, target_rgb=target_rgb
                 )
             ds_b, wins = emit_epoch_start_ds(pts, dts, pcs["fr"], comp_num, 0, pal_new, objs_new, canvas=canvas, is_bot_flags=flags)
             out_bytes.extend(ds_b)
@@ -940,17 +949,21 @@ def run_build(
 
         # CASE 3: Unmodified pure bottom dialogue -> lossless PDS remap!
         if has_bot and not has_nonbot:
+            is_stylized = (recolor_mode != "none" and is_stylized_chromatic_fill(info["bot_objs"], info["pal"]))
+            eff_recolor = "none" if is_stylized else recolor_mode
+            if is_stylized:
+                stats["protected_colored_bot_fx"] += 1
             bot_used_eids = set()
             for _, od in info["bot_objs"]:
                 bot_used_eids.update(np.unique(decode_rle_grid(od["rle"], od["w"], od["h"])).tolist())
-            rem_pal = remap_pal_to_spec(info["pal"], mode=recolor_mode, used_ids=bot_used_eids)
+            rem_pal = remap_pal_to_spec(info["pal"], mode=eff_recolor, used_ids=bot_used_eids, target_rgb=target_rgb)
             if not has_strip and not force_epoch_start and len(info["pds_segs"]) > 0:
                 for seg in info["ds"]:
                     if seg["type"] == 0x16:
                         p2 = dict(pcs)
                         p2["comp_num"] = comp_num & 0xFFFF
                         out_bytes.extend(make_seg(seg["pts"], seg["dts"], 0x16, build_pcs(p2)))
-                    elif seg["type"] == 0x14 and recolor_mode != "none":
+                    elif seg["type"] == 0x14 and eff_recolor != "none":
                         pid, ver, ents = parse_pds(seg["payload"])
                         ents_new = {k: rem_pal[k] for k in ents.keys()}
                         out_bytes.extend(make_seg(seg["pts"], seg["dts"], 0x14, build_pds(pid, ver, ents_new)))
@@ -972,7 +985,11 @@ def run_build(
             continue
 
         # CASE 4: Mixed unmodified bottom dialogue + non-bottom sign/lyric -> isolated palette!
-        if recolor_mode == "none" and not has_strip and not force_epoch_start:
+        is_stylized = (recolor_mode != "none" and is_stylized_chromatic_fill(info["bot_objs"], info["pal"]))
+        eff_recolor = "none" if is_stylized else recolor_mode
+        if is_stylized:
+            stats["protected_colored_bot_fx"] += 1
+        if eff_recolor == "none" and not has_strip and not force_epoch_start:
             for seg in info["ds"]:
                 if seg["type"] == 0x16:
                     p2 = dict(pcs)
@@ -986,7 +1003,7 @@ def run_build(
             last_emitted_sig = cur_sig
         else:
             pal_new, objs_new, flags = isolate_mixed_palette_and_patch_bottom(
-                info["nonbot_objs"], info["bot_objs"], info["pal"], recolor_mode=recolor_mode, edited_rgba=None
+                info["nonbot_objs"], info["bot_objs"], info["pal"], recolor_mode=eff_recolor, edited_rgba=None, target_rgb=target_rgb
             )
             ds_b, wins = emit_epoch_start_ds(pts, dts, pcs["fr"], comp_num, 0, pal_new, objs_new, canvas=canvas, is_bot_flags=flags)
             out_bytes.extend(ds_b)
@@ -1046,6 +1063,9 @@ def run_validate(
     box_cfg.update(plan.get("dialogue_box", {}))
     strip_regions = plan.get("strip_regions", [])
     recolor_mode = plan.get("recolor_mode", "spec_black")
+    target_rgb = resolve_target_rgb(plan.get("target_rgb"))
+    exp_rgb = ycbcr709_to_rgb(*rgb_to_ycbcr709(*target_rgb))
+    lum_thr = max(60.0, (0.299 * exp_rgb[0] + 0.587 * exp_rgb[1] + 0.114 * exp_rgb[2]) * 0.72)
     retime_cfg = plan.get("retime")
 
     # Gate 1: Native structural parse & full RLE decode
@@ -1092,6 +1112,7 @@ def run_validate(
 
     stripped_left = 0
     colored_bot = []
+    protected_colored_bot_fx = 0
     fill_rgbs = []
     mixed_evs = []
     nonbot_only_evs = []
@@ -1108,6 +1129,9 @@ def run_validate(
         elif nonbot_objs and not bot_objs:
             nonbot_only_evs.append(ev)
         if bot_objs:
+            if is_stylized_chromatic_fill(bot_objs, ev["pal"]):
+                protected_colored_bot_fx += 1
+                continue
             im, _ = render_objs_rgba(bot_objs, ev["pal"])
             arr = np.array(im)
             op = arr[arr[:, :, 3] >= 200][:, :3]
@@ -1118,7 +1142,7 @@ def run_validate(
                     if max_sp > 14:
                         colored_bot.append({"ev_id": ev["id"], "start": round(st, 2), "max_spread": max_sp})
                 lum = 0.299 * op[:, 0] + 0.587 * op[:, 1] + 0.114 * op[:, 2]
-                br = op[lum >= 170]
+                br = op[lum >= lum_thr]
                 if len(br) > 20:
                     fill_rgbs.append(tuple(int(round(v)) for v in np.median(br, axis=0)))
 
@@ -1160,7 +1184,7 @@ def run_validate(
     rgb_max = [int(max(c[k] for c in fill_rgbs)) for k in range(3)] if fill_rgbs else None
     rgb_med = [int(round(x)) for x in np.median(fill_rgbs, axis=0)] if fill_rgbs else None
     drift_ok = max_drift_ms <= (1.0 if retime_cfg else 0.05)
-    rgb_ok = True if recolor_mode == "none" or rgb_med is None else (all(abs(rgb_med[k] - (233, 228, 229)[k]) <= 2 for k in range(3)))
+    rgb_ok = True if recolor_mode == "none" or rgb_med is None else (all(abs(rgb_med[k] - exp_rgb[k]) <= 2 for k in range(3)))
     gate4_pass = (stripped_left == 0 and len(colored_bot) == 0 and drift_ok and rgb_ok)
     g4 = {
         "status": "PASS" if gate4_pass else "FAILED",
@@ -1168,6 +1192,9 @@ def run_validate(
         "stripped_regions_left": stripped_left,
         "colored_bottom_count": len(colored_bot),
         "colored_bottom_sample": colored_bot[:5],
+        "protected_colored_bot_fx": protected_colored_bot_fx,
+        "target_rgb": rgb_to_hex(target_rgb),
+        "expected_decoded_rgb": list(exp_rgb),
         "fill_rgb_median": rgb_med,
         "fill_rgb_min": rgb_min,
         "fill_rgb_max": rgb_max,

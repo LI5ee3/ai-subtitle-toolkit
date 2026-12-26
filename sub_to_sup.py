@@ -177,14 +177,30 @@ def _is_neutral_spec_crop(crop: np.ndarray) -> bool:
     return int(np.percentile(spread, 98)) <= 12
 
 
+def _extract_spec_style_rgb(header_lines: List[str]) -> Optional[Tuple[int, int, int]]:
+    """Read PrimaryColour (&HAABBGGRR) of `Style: 统一对白` from ASS header so builtin PGS quantization
+    preserves SDR (#E8E4E4), HDR (#B6B2B2), or any custom neutral fill luminance at full 64-step precision."""
+    for ln in header_lines:
+        s = ln.strip()
+        if s.lower().startswith(f"style: {STYLE_NAME.lower()},"):
+            parts = s.split(":", 1)[1].lstrip().split(",")
+            if len(parts) >= 4:
+                m = re.fullmatch(r"&H([0-9A-Fa-f]{6,8})", parts[3].strip())
+                if m:
+                    hx = m.group(1)[-6:]
+                    return (int(hx[4:6], 16), int(hx[2:4], 16), int(hx[0:2], 16))
+    return None
+
+
 def _encode_crops_to_objs(
     crops: List[Tuple[int, int, int, int, np.ndarray]],
+    target_rgb: Optional[Tuple[int, int, int]] = None,
 ) -> Tuple[Dict[int, Tuple[int, int, int, int]], List[Tuple[dict, dict]], List[bool]]:
     """Quantize 1 or 2 crops into a shared BD-ROM palette + ODS objects with clean slot isolation."""
     if len(crops) == 1:
         x, y, w, h, cr = crops[0]
         if _is_neutral_spec_crop(cr):
-            pal, rle = quantize_spec_rgba(cr)
+            pal, rle = quantize_spec_rgba(cr, target_rgb=target_rgb)
         else:
             pal, rle = quantize_rgba_fullcolor(cr)
         objs = [({"id": 0, "wid": 0, "flag": 0, "x": x, "y": y, "crop": None}, {"id": 0, "w": w, "h": h, "rle": rle})]
@@ -199,8 +215,8 @@ def _encode_crops_to_objs(
 
     if n0 and n1:
         # Both are neutral spec dialogue -> share a single 128-entry spec palette cleanly!
-        pal0, rle0 = quantize_spec_rgba(c0)
-        _, rle1 = quantize_spec_rgba(c1)
+        pal0, rle0 = quantize_spec_rgba(c0, target_rgb=target_rgb)
+        _, rle1 = quantize_spec_rgba(c1, target_rgb=target_rgb)
         objs = [
             ({"id": 0, "wid": 0, "flag": 0, "x": x0, "y": y0, "crop": None}, {"id": 0, "w": w0, "h": h0, "rle": rle0}),
             ({"id": 1, "wid": 1, "flag": 0, "x": x1, "y": y1, "crop": None}, {"id": 1, "w": w1, "h": h1, "rle": rle1}),
@@ -210,8 +226,8 @@ def _encode_crops_to_objs(
     # Mixed chromatic + neutral (or two chromatic) -> strictly isolated palette slots!
     slots_top = list(range(1, 160))
     slots_bot = list(range(160, 256))
-    pal_top, rle0 = quantize_spec_rgba(c0, (0, slots_top)) if n0 else quantize_rgba_fullcolor(c0, (0, slots_top))
-    pal_bot, rle1 = quantize_spec_rgba(c1, (0, slots_bot)) if n1 else quantize_rgba_fullcolor(c1, (0, slots_bot))
+    pal_top, rle0 = quantize_spec_rgba(c0, (0, slots_top), target_rgb=target_rgb) if n0 else quantize_rgba_fullcolor(c0, (0, slots_top))
+    pal_bot, rle1 = quantize_spec_rgba(c1, (0, slots_bot), target_rgb=target_rgb) if n1 else quantize_rgba_fullcolor(c1, (0, slots_bot))
     merged_pal = {0: (16, 128, 128, 0)}
     merged_pal.update(pal_top)
     merged_pal.update(pal_bot)
@@ -236,6 +252,7 @@ def compile_builtin_libass(
     work_dir.mkdir(parents=True, exist_ok=True)
     ass_clean = _ensure_ycbcr_none(read_text_auto(ass_path))
     header_lines, dialogues, anim_count = _parse_ass_structure(ass_clean)
+    spec_rgb = _extract_spec_style_rgb(header_lines)
     if not dialogues:
         raise RuntimeError("No visible Dialogue events found in subtitle.")
 
@@ -319,7 +336,7 @@ def compile_builtin_libass(
                 split_2wds_count += 1
             if any(not _is_neutral_spec_crop(c[4]) for c in crops):
                 chromatic_frames += 1
-            encoded_states[uid] = _encode_crops_to_objs(crops)
+            encoded_states[uid] = _encode_crops_to_objs(crops, target_rgb=spec_rgb)
         rc = proc.wait()
         if rc != 0:
             err_txt = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
@@ -526,7 +543,7 @@ def validate_compiled_sup(out_sup: Path, val_dir: Path, mkvmerge_explicit: Optio
         op = arr[arr[:, :, 3] >= 200][:, :3]
         if len(op) > 20:
             lum = 0.299 * op[:, 0] + 0.587 * op[:, 1] + 0.114 * op[:, 2]
-            br = op[lum >= 170]
+            br = op[lum >= 110]
             if len(br) > 20:
                 fill_rgbs.append(tuple(int(round(v)) for v in np.median(br, axis=0)))
         y0 = hdr_h + ri * row_h

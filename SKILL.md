@@ -23,7 +23,7 @@ metadata:
 
 > **Consumer**: Autonomous AI Agents (Windows / macOS / Linux).
 > **Skill Path Rule**: Resolve all scripts (`<skill_dir>/sub_pipeline.py`, `<skill_dir>/pgs_audit.py`, etc.) and reference docs (`<skill_dir>/方正粗圆_GBK_样式参数与统一字幕规则.md`) relative to the directory containing this `SKILL.md`. Always invoke Python with `python -B` so `<skill_dir>` stays free of `__pycache__`.
-> **Cold-Start Rule**: **Do NOT pre-load `方正粗圆_GBK_样式参数与统一字幕规则.md` on routine runs** — all style parameters (`方正粗圆_GBK` 75/50 `#E8E4E4`, black outline/shadow=2, `YCbCr Matrix: None`), audio tiers, and 5-gate checks are enforced deterministically in code. Open it only for non-16:9 canvas math or edge-case policy disputes.
+> **Cold-Start Rule**: **Do NOT pre-load `方正粗圆_GBK_样式参数与统一字幕规则.md` on routine runs** — all style parameters (`方正粗圆_GBK` 75/50, SDR `#E8E4E4` `Y=213` / HDR & DV auto `#B6B2B2` `Y=170`, black outline/shadow=2, `YCbCr Matrix: None`), audio tiers, and 5-gate checks are enforced deterministically in code. Open it only for non-16:9 canvas math or edge-case policy disputes.
 > **Hard Invariants**:
 > 1. Source videos & subtitles are **read-only**. All scratch goes in external `--scratch`; write ONLY the final deliverable alongside the media file.
 > 2. ALWAYS pass `--json`. Exit codes: `0 = PASS`, `2 = BLOCKED/REVIEW` (follow `next_actions`), `3 = ENV_ERROR`.
@@ -83,7 +83,7 @@ python -B "<S>/pgs_audit.py" merge-batches --manifest "<REVIEW_BATCHES>" --out "
 ```bash
 python -B "<S>/sub_pipeline.py" finalize --state "<SCRATCH>/pipeline_state.json" --out "<MEDIA_DIR>/<DELIVERABLE>.方正粗圆校对版.<sup|ass>" --strip-regions auto --json
 ```
-*(Auto-picks `merged_findings.json`, `proof_decisions.json`, `audio_batches_out/`, and `suggested_strip_regions.json`; passes `--strict-audio` by default; pass `--retypeset-mode all_bottom_dialogue --retypeset-source <srt>` if `font_specimen.png` is non-方正粗圆, or `--to-sup` for Path B `.sup` delivery.)*
+*(Auto-picks `merged_findings.json`, `proof_decisions.json`, `audio_batches_out/`, `suggested_strip_regions.json`, and dynamic-range brightness via `--brightness auto|sdr|hdr|#RRGGBB` — HDR/DV videos auto-use `#B6B2B2` `Y=170` matching 4K UHD Blu-ray PGS `#B4B4B4`, SDR videos keep `#E8E4E4` `Y=213`; passes `--strict-audio` by default; pass `--retypeset-mode all_bottom_dialogue --retypeset-source <srt>` if `font_specimen.png` is non-方正粗圆, or `--to-sup` for Path B `.sup` delivery.)*
 - Visually inspect `gate5_visual_sheets` from the FINAL deliverable; report technical `PASS` + SHA-256 + on-device player check pending.
 
 ---
