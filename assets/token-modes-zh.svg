@@ -1,0 +1,86 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="430" viewBox="0 0 1200 430" role="img">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0B1120"/>
+      <stop offset="55%" stop-color="#111827"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+    <linearGradient id="cardGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#162033"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+    <linearGradient id="screenGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#172542"/>
+      <stop offset="50%" stop-color="#1E293B"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+    <radialGradient id="cyanGlow" cx="78%" cy="32%" r="48%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="amberGlow" cx="18%" cy="88%" r="45%">
+      <stop offset="0%" stop-color="#FBBF24" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#FBBF24" stop-opacity="0"/>
+    </radialGradient>
+    <filter id="subShadow" x="-10%" y="-10%" width="120%" height="130%">
+      <feDropShadow dx="1.8" dy="1.8" stdDeviation="0.6" flood-color="#000000" flood-opacity="0.95"/>
+    </filter>
+  </defs>
+  <rect x="1" y="1" width="1198" height="428" rx="20" fill="url(#bgGrad)" stroke="#243047" stroke-width="1.5"/>
+  <text x="36" y="44" font-family="'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="24" font-weight="800" fill="#F8FAFC">四档审阅模式与 Token 成本对比</text>
+  <text x="36" y="70" font-family="'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="13.5" fill="#94A3B8">默认 review 档保持全片逐句校对与严格位图/听音门禁，Token 消耗较传统全图方案直降 90%–95%</text>
+
+  <!-- Left Bar Chart Card -->
+  <rect x="36" y="92" width="654" height="312" rx="14" fill="url(#cardGrad)" stroke="#1E293B" stroke-width="1.3"/>
+  <text x="58" y="124" font-family="'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="14" font-weight="700" fill="#E2E8F0">单部电影相对 Token 成本对比（约 1,200 句对白基准）</text>
+  <line x1="56" y1="136" x2="670" y2="136" stroke="#1E293B" stroke-width="1"/>
+  <text x="58" y="167" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Courier New', monospace" font-size="13.5" font-weight="700" fill="#F43F5E">full-vision</text>
+  <text x="58" y="185" font-family="'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="11" fill="#94A3B8">全图基线</text>
+  <rect x="172" y="154" width="496" height="32" rx="8" fill="#131D31" stroke="#1E293B"/>
+  <rect x="172" y="154" width="460" height="32" rx="8" fill="#F43F5E" fill-opacity="0.88"/>
+  <text x="186" y="174.5" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Courier New', monospace" font-size="12" font-weight="700" fill="#FFF1F2">100%  ·  ~18 Turns · 100% PNGs</text>
+  <text x="58" y="229" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Courier New', monospace" font-size="13.5" font-weight="700" fill="#38BDF8">review ★</text>
+  <text x="58" y="247" font-family="'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="11" fill="#94A3B8">默认推荐</text>
+  <rect x="172" y="216" width="496" height="32" rx="8" fill="#131D31" stroke="#1E293B"/>
+  <rect x="172" y="216" width="44" height="32" rx="8" fill="#38BDF8" fill-opacity="0.88"/>
+  <text x="228" y="236.5" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Courier New', monospace" font-size="12" font-weight="700" fill="#E2E8F0">-90%~95%  ·  4–5 Turns · 2–3 TSVs + 1–2 Proof PNGs</text>
+  <text x="58" y="291" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Courier New', monospace" font-size="13.5" font-weight="700" fill="#34D399">spot</text>
+  <text x="58" y="309" font-family="'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="11" fill="#94A3B8">可信抽查</text>
+  <rect x="172" y="278" width="496" height="32" rx="8" fill="#131D31" stroke="#1E293B"/>
+  <rect x="172" y="278" width="22" height="32" rx="8" fill="#34D399" fill-opacity="0.88"/>
+  <text x="206" y="298.5" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Courier New', monospace" font-size="12" font-weight="700" fill="#E2E8F0">-95%~98%  ·  3–4 Turns · 1 × 40-Row TSV (Auto-Escalate)</text>
+  <text x="58" y="353" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Courier New', monospace" font-size="13.5" font-weight="700" fill="#A78BFA">style-only</text>
+  <text x="58" y="371" font-family="'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="11" fill="#94A3B8">仅样式/同步</text>
+  <rect x="172" y="340" width="496" height="32" rx="8" fill="#131D31" stroke="#1E293B"/>
+  <rect x="172" y="340" width="10" height="32" rx="8" fill="#A78BFA" fill-opacity="0.88"/>
+  <text x="194" y="360.5" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Courier New', monospace" font-size="12" font-weight="700" fill="#E2E8F0">-98%+  ·  2 Turns · 0 Translation Review</text>
+
+  <!-- Right 0-Token Stack Card -->
+  <rect x="712" y="92" width="452" height="312" rx="14" fill="url(#cardGrad)" stroke="#34D399" stroke-opacity="0.4" stroke-width="1.3"/>
+  <text x="734" y="124" font-family="'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="14" font-weight="700" fill="#6EE7B7">0-Token 本地自动化底座</text>
+  <line x1="732" y1="136" x2="1144" y2="136" stroke="#1E293B" stroke-width="1"/>
+  <circle cx="742" cy="150" r="7.5" fill="#064E3B" stroke="#34D399" stroke-width="1.2"/>
+  <text x="742" y="154" text-anchor="middle" font-family="'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="10" font-weight="800" fill="#34D399">✓</text>
+  <text x="760" y="149" font-family="'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="12.5" font-weight="700" fill="#F1F5F9">缓存 RapidOCR (ocr_cache.json)</text>
+  <text x="760" y="166" font-family="'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="11" fill="#94A3B8">单次识别复用全程，消除 100% 底对白看图消耗</text>
+  <circle cx="742" cy="192" r="7.5" fill="#064E3B" stroke="#34D399" stroke-width="1.2"/>
+  <text x="742" y="196" text-anchor="middle" font-family="'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="10" font-weight="800" fill="#34D399">✓</text>
+  <text x="760" y="191" font-family="'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="12.5" font-weight="700" fill="#F1F5F9">RapidOCR 同步自动锚点 + Fraction 拟合</text>
+  <text x="760" y="208" font-family="'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="11" fill="#94A3B8">SUP 自动对齐文本参考轨，免人工逐帧看图打点</text>
+  <circle cx="742" cy="234" r="7.5" fill="#064E3B" stroke="#34D399" stroke-width="1.2"/>
+  <text x="742" y="238" text-anchor="middle" font-family="'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="10" font-weight="800" fill="#34D399">✓</text>
+  <text x="760" y="233" font-family="'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="12.5" font-weight="700" fill="#F1F5F9">0-Token 漏句 / 乱码 / CJK 译名分裂预筛</text>
+  <text x="760" y="250" font-family="'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="11" fill="#94A3B8">Python 精准定位缺口、长短异常与译名冲突</text>
+  <circle cx="742" cy="276" r="7.5" fill="#064E3B" stroke="#34D399" stroke-width="1.2"/>
+  <text x="742" y="280" text-anchor="middle" font-family="'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="10" font-weight="800" fill="#34D399">✓</text>
+  <text x="760" y="275" font-family="'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="12.5" font-weight="700" fill="#F1F5F9">0-Token 变音符与杂散 HTML 自动修复</text>
+  <text x="760" y="292" font-family="'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="11" fill="#94A3B8">ñ/é 还原与 &lt;i&gt;/&lt;b&gt; 清理直接并入补丁，零人工</text>
+  <circle cx="742" cy="318" r="7.5" fill="#064E3B" stroke="#34D399" stroke-width="1.2"/>
+  <text x="742" y="322" text-anchor="middle" font-family="'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="10" font-weight="800" fill="#34D399">✓</text>
+  <text x="760" y="317" font-family="'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="12.5" font-weight="700" fill="#F1F5F9">0-Token 广告跑马灯识别 + 简单句过滤</text>
+  <text x="760" y="334" font-family="'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="11" fill="#94A3B8">自动生成清除框；过滤无争议 Yeah/Okay 降噪</text>
+  <circle cx="742" cy="360" r="7.5" fill="#064E3B" stroke="#34D399" stroke-width="1.2"/>
+  <text x="742" y="364" text-anchor="middle" font-family="'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="10" font-weight="800" fill="#34D399">✓</text>
+  <text x="760" y="359" font-family="'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="12.5" font-weight="700" fill="#F1F5F9">仅异常集群 FX 核查 + 单声道 16kHz 听音</text>
+  <text x="760" y="376" font-family="'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="11" fill="#94A3B8">FX 看图直降 75%–90%；静音幻觉自动标警</text>
+</svg>

@@ -1,0 +1,135 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="520" viewBox="0 0 1200 520" role="img">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0B1120"/>
+      <stop offset="55%" stop-color="#111827"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+    <linearGradient id="cardGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#162033"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+    <linearGradient id="screenGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#172542"/>
+      <stop offset="50%" stop-color="#1E293B"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+    <radialGradient id="cyanGlow" cx="78%" cy="32%" r="48%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="amberGlow" cx="18%" cy="88%" r="45%">
+      <stop offset="0%" stop-color="#FBBF24" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#FBBF24" stop-opacity="0"/>
+    </radialGradient>
+    <filter id="subShadow" x="-10%" y="-10%" width="120%" height="130%">
+      <feDropShadow dx="1.8" dy="1.8" stdDeviation="0.6" flood-color="#000000" flood-opacity="0.95"/>
+    </filter>
+  </defs>
+  <rect x="1" y="1" width="1198" height="518" rx="20" fill="url(#bgGrad)" stroke="#243047" stroke-width="1.5"/>
+  <text x="36" y="44" font-family="'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="24" font-weight="800" fill="#F8FAFC">End-to-End Architecture &amp; 4-Turn Macro Pipeline</text>
+  <text x="36" y="70" font-family="'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="13.5" fill="#94A3B8">Deterministic 0-Token Python Engine runs 95% of the pipeline; AI Agent focuses on semantic &amp; evidence decisions</text>
+
+  <!-- 3 Input Paths -->
+  <rect x="36" y="94" width="364" height="84" rx="12" fill="url(#cardGrad)" stroke="#38BDF8" stroke-opacity="0.5" stroke-width="1.3"/>
+  <rect x="50" y="108" width="156" height="22" rx="6" fill="#0C4A6E"/>
+  <text x="128.0" y="123" text-anchor="middle" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Courier New', monospace" font-size="11.2" font-weight="700" fill="#38BDF8">Path A · SUP / PGS</text>
+  <text x="386" y="123" text-anchor="end" font-family="'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="11.8" font-weight="600" fill="#E2E8F0">Blu-ray / Remux Bitmaps</text>
+  <text x="52" y="158" font-family="'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="12.2" fill="#94A3B8">Binary-lossless hybrid patching · 100% FX intact</text>
+  <rect x="418" y="94" width="364" height="84" rx="12" fill="url(#cardGrad)" stroke="#34D399" stroke-opacity="0.5" stroke-width="1.3"/>
+  <rect x="432" y="108" width="192" height="22" rx="6" fill="#064E3B"/>
+  <text x="528.0" y="123" text-anchor="middle" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Courier New', monospace" font-size="11.2" font-weight="700" fill="#34D399">Path B · ASS / SSA / SRT</text>
+  <text x="768" y="123" text-anchor="end" font-family="'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="11.8" font-weight="600" fill="#E2E8F0">Text &amp; Blu-ray Export</text>
+  <text x="434" y="158" font-family="'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="12.2" fill="#94A3B8">Split-bilingual merge · Ad strip · Optional .sup</text>
+  <rect x="800" y="94" width="364" height="84" rx="12" fill="url(#cardGrad)" stroke="#A78BFA" stroke-opacity="0.5" stroke-width="1.3"/>
+  <rect x="814" y="108" width="156" height="22" rx="6" fill="#3B0764"/>
+  <text x="892.0" y="123" text-anchor="middle" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Courier New', monospace" font-size="11.2" font-weight="700" fill="#A78BFA">Path C · TV Season</text>
+  <text x="1150" y="123" text-anchor="end" font-family="'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="11.8" font-weight="600" fill="#E2E8F0">Multi-Episode Season Loop</text>
+  <text x="816" y="158" font-family="'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="12.2" fill="#94A3B8">Per-episode sync · Cross-episode glossary gate</text>
+
+  <!-- Funnel Connectors -->
+  <line x1="218" y1="178" x2="218" y2="196" stroke="#475569" stroke-width="1.5"/>
+  <line x1="600" y1="178" x2="600" y2="196" stroke="#475569" stroke-width="1.5"/>
+  <line x1="982" y1="178" x2="982" y2="196" stroke="#475569" stroke-width="1.5"/>
+  <line x1="218" y1="196" x2="982" y2="196" stroke="#475569" stroke-width="1.5"/>
+  <line x1="168" y1="196" x2="168" y2="208" stroke="#38BDF8" stroke-width="2"/>
+  <line x1="168" y1="196" x2="218" y2="196" stroke="#38BDF8" stroke-width="1.5"/>
+  <polygon points="163,207 168,215 173,207" fill="#38BDF8"/>
+
+  <!-- 4 Turns -->
+  <rect x="36" y="216" width="264" height="226" rx="14" fill="url(#cardGrad)" stroke="#38BDF8" stroke-opacity="0.65" stroke-width="1.5"/>
+  <rect x="36" y="216" width="264" height="4" rx="2" fill="#38BDF8"/>
+  <text x="52" y="244" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Courier New', monospace" font-size="11.5" font-weight="800" fill="#38BDF8">TURN 1</text>
+  <rect x="148" y="229" width="138" height="21" rx="6" fill="#0C4A6E"/>
+  <text x="217" y="243.5" text-anchor="middle" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Courier New', monospace" font-size="10.2" font-weight="700" fill="#38BDF8">0 LLM Tokens</text>
+  <text x="52" y="269" font-family="'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="14" font-weight="700" fill="#F8FAFC">sub_pipeline.py prepare</text>
+  <line x1="50" y1="278" x2="286" y2="278" stroke="#1E293B" stroke-width="1"/>
+  <circle cx="52" cy="290" r="2.8" fill="#38BDF8"/>
+  <text x="62" y="294" font-family="'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="11.3" fill="#CBD5E1">Probe + auto ref &amp; forced tracks</text>
+  <circle cx="52" cy="324" r="2.8" fill="#38BDF8"/>
+  <text x="62" y="328" font-family="'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="11.3" fill="#CBD5E1">RapidOCR anchors + Fraction sync</text>
+  <circle cx="52" cy="358" r="2.8" fill="#38BDF8"/>
+  <text x="62" y="362" font-family="'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="11.3" fill="#CBD5E1">Cached OCR + autofix + ad OCR</text>
+  <circle cx="52" cy="392" r="2.8" fill="#38BDF8"/>
+  <text x="62" y="396" font-family="'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="11.3" fill="#CBD5E1">Split mixed + flagged FX check</text>
+  <line x1="302" y1="329" x2="316" y2="329" stroke="#64748B" stroke-width="2"/>
+  <polygon points="316,324 323,329 316,334" fill="#94A3B8"/>
+  <rect x="324" y="216" width="264" height="226" rx="14" fill="url(#cardGrad)" stroke="#FBBF24" stroke-opacity="0.65" stroke-width="1.5"/>
+  <rect x="324" y="216" width="264" height="4" rx="2" fill="#FBBF24"/>
+  <text x="340" y="244" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Courier New', monospace" font-size="11.5" font-weight="800" fill="#FBBF24">TURN 2</text>
+  <rect x="436" y="229" width="138" height="21" rx="6" fill="#78350F"/>
+  <text x="505" y="243.5" text-anchor="middle" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Courier New', monospace" font-size="10.2" font-weight="700" fill="#FBBF24">Flash / 0-PNG Spot</text>
+  <text x="340" y="269" font-family="'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="14" font-weight="700" fill="#F8FAFC">Lightweight Review</text>
+  <line x1="338" y1="278" x2="574" y2="278" stroke="#1E293B" stroke-width="1"/>
+  <circle cx="340" cy="290" r="2.8" fill="#FBBF24"/>
+  <text x="350" y="294" font-family="'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="11.3" fill="#CBD5E1">review: 2–3 × 500-line TSVs</text>
+  <circle cx="340" cy="324" r="2.8" fill="#FBBF24"/>
+  <text x="350" y="328" font-family="'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="11.3" fill="#CBD5E1">Parallel Flash subagents (1/TSV)</text>
+  <circle cx="340" cy="358" r="2.8" fill="#FBBF24"/>
+  <text x="350" y="362" font-family="'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="11.3" fill="#CBD5E1">spot: 1 × 40-row TSV in main ctx</text>
+  <circle cx="340" cy="392" r="2.8" fill="#FBBF24"/>
+  <text x="350" y="396" font-family="'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="11.3" fill="#CBD5E1">Sparse JSON + Tier-1 / Tier-2 split</text>
+  <line x1="590" y1="329" x2="604" y2="329" stroke="#64748B" stroke-width="2"/>
+  <polygon points="604,324 611,329 604,334" fill="#94A3B8"/>
+  <rect x="612" y="216" width="264" height="226" rx="14" fill="url(#cardGrad)" stroke="#FBBF24" stroke-opacity="0.65" stroke-width="1.5"/>
+  <rect x="612" y="216" width="264" height="4" rx="2" fill="#FBBF24"/>
+  <text x="628" y="244" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Courier New', monospace" font-size="11.5" font-weight="800" fill="#FBBF24">TURN 3</text>
+  <rect x="724" y="229" width="138" height="21" rx="6" fill="#78350F"/>
+  <text x="793" y="243.5" text-anchor="middle" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Courier New', monospace" font-size="10.2" font-weight="700" fill="#FBBF24">1–2 PNG + Mono Audio</text>
+  <text x="628" y="269" font-family="'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="14" font-weight="700" fill="#F8FAFC">Gates · Proof · Audio</text>
+  <line x1="626" y1="278" x2="862" y2="278" stroke="#1E293B" stroke-width="1"/>
+  <circle cx="628" cy="290" r="2.8" fill="#FBBF24"/>
+  <text x="638" y="294" font-family="'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="11.3" fill="#CBD5E1">merge-batches: coverage &amp; terms</text>
+  <circle cx="628" cy="324" r="2.8" fill="#FBBF24"/>
+  <text x="638" y="328" font-family="'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="11.3" fill="#CBD5E1">Auto-escalate spot (≥3 / ≥8%)</text>
+  <circle cx="628" cy="358" r="2.8" fill="#FBBF24"/>
+  <text x="638" y="362" font-family="'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="11.3" fill="#CBD5E1">proof-sheet: 1–2 PNGs cut OCR err</text>
+  <circle cx="628" cy="392" r="2.8" fill="#FBBF24"/>
+  <text x="638" y="396" font-family="'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="11.3" fill="#CBD5E1">Tier-2 mono 16kHz + silence guard</text>
+  <line x1="878" y1="329" x2="892" y2="329" stroke="#64748B" stroke-width="2"/>
+  <polygon points="892,324 899,329 892,334" fill="#94A3B8"/>
+  <rect x="900" y="216" width="264" height="226" rx="14" fill="url(#cardGrad)" stroke="#34D399" stroke-opacity="0.65" stroke-width="1.5"/>
+  <rect x="900" y="216" width="264" height="4" rx="2" fill="#34D399"/>
+  <text x="916" y="244" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Courier New', monospace" font-size="11.5" font-weight="800" fill="#34D399">TURN 4</text>
+  <rect x="1012" y="229" width="138" height="21" rx="6" fill="#064E3B"/>
+  <text x="1081" y="243.5" text-anchor="middle" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Courier New', monospace" font-size="10.2" font-weight="700" fill="#34D399">0 LLM Tokens</text>
+  <text x="916" y="269" font-family="'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="14" font-weight="700" fill="#F8FAFC">sub_pipeline.py finalize</text>
+  <line x1="914" y1="278" x2="1150" y2="278" stroke="#1E293B" stroke-width="1"/>
+  <circle cx="916" cy="290" r="2.8" fill="#34D399"/>
+  <text x="926" y="294" font-family="'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="11.3" fill="#CBD5E1">build-plan + --strict-audio gate</text>
+  <circle cx="916" cy="324" r="2.8" fill="#34D399"/>
+  <text x="926" y="328" font-family="'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="11.3" fill="#CBD5E1">Lossless patch / unify / .sup</text>
+  <circle cx="916" cy="358" r="2.8" fill="#34D399"/>
+  <text x="926" y="362" font-family="'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="11.3" fill="#CBD5E1">Full 5-Gate deterministic check</text>
+  <circle cx="916" cy="392" r="2.8" fill="#34D399"/>
+  <text x="926" y="396" font-family="'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="11.3" fill="#CBD5E1">FX before/after diff + SHA-256</text>
+
+  <!-- Bottom Legend Bar -->
+  <rect x="36" y="462" width="1128" height="38" rx="10" fill="#0D1424" stroke="#1E293B"/>
+  <circle cx="58" cy="481" r="5.5" fill="#38BDF8"/>
+  <text x="72" y="485.5" font-family="'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="12" fill="#CBD5E1">0-Token Deterministic Python Engine (24 Modules / ~15.5k LOC)</text>
+  <circle cx="540" cy="481" r="5.5" fill="#FBBF24"/>
+  <text x="554" y="485.5" font-family="'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="12" fill="#CBD5E1">Minimal-Token AI Semantic &amp; Proof Layer</text>
+  <circle cx="888" cy="481" r="5.5" fill="#34D399"/>
+  <text x="902" y="485.5" font-family="'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="12" fill="#CBD5E1">Source Media 100% Read-Only</text>
+</svg>
