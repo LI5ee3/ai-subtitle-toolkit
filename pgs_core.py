@@ -4742,7 +4742,8 @@ def write_compact_tsv_batches(
         if is_path_a:
             eff_rules.append(
                 "SUP_OCR INPUT: ZH & SUB_EN come from local RapidOCR of bitmaps (NOT raw text). "
-                "NEVER propose edits purely for obvious OCR artifacts: speaker dashes misread as '一'/'－', "
+                "NEVER propose edits purely for obvious OCR artifacts: missing Chinese inter-clause spaces or trailing punctuation "
+                "(RapidOCR systematically drops Chinese spaces/punctuation), speaker dashes misread as '一'/'－', "
                 "ellipses misread as '·'/'··'/'····', minor 1-2 char EN OCR slips ('litle'/'Wel...'/'jus...'), "
                 "or blank ZH on LOW_OCR rows (proof-sheet visually inspects blank/low-OCR bitmaps automatically). "
                 "ONLY flag real semantic mistranslations, omissions, HK/TW phrasing, term inconsistencies, or genuine typos."
@@ -4780,17 +4781,23 @@ def write_compact_tsv_batches(
             zh_s = re.sub(r"[\t\r\n]+", " ", zh_s).strip()
             sub_en = re.sub(r"[\t\r\n]+", " ", sub_en).strip()
 
-            # Omit redundant sub_en when matching ref (or minor 1-2 char RapidOCR slip on Path A)
+            # Omit redundant sub_en when matching ref (or minor RapidOCR slip/confusable on Path A without diacritic diff)
             n_sub = _norm_en_cmp(sub_en) if sub_en else ""
             n_ref = _norm_en_cmp(ref_s) if ref_s else ""
+            has_diacritic_diff = any(ord(ch) > 127 for ch in ref_s) and (
+                {ch for ch in ref_s if ord(ch) > 127} != {ch for ch in sub_en if ord(ch) > 127}
+            )
+            f_sub = n_sub.replace("1", "l").replace("0", "o") if (is_path_a and not has_diacritic_diff) else n_sub
+            f_ref = n_ref.replace("1", "l").replace("0", "o") if (is_path_a and not has_diacritic_diff) else n_ref
             en_matches = bool(
                 not sub_en
                 or r.get("auto_fixed")
                 or (n_ref and n_sub == n_ref)
                 or (
                     is_path_a
-                    and min(len(n_sub), len(n_ref)) >= 5
-                    and difflib.SequenceMatcher(None, n_sub, n_ref).ratio() >= 0.90
+                    and not has_diacritic_diff
+                    and min(len(f_sub), len(f_ref)) >= 4
+                    and (f_sub == f_ref or difflib.SequenceMatcher(None, f_sub, f_ref).ratio() >= 0.88)
                 )
             )
             if en_matches:

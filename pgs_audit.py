@@ -908,7 +908,7 @@ def cmd_sheets(args: argparse.Namespace) -> None:
 
     # Extract cross-film watch_terms and run 0-token anomaly/gap/terminology pre-scan
     bsize = max(1, int(args.batch_size))
-    batch_lines_tsv = max(40, int(getattr(args, "batch_lines", 500)))
+    batch_lines_tsv = max(40, int(getattr(args, "batch_lines", 900)))
     virtual_step = (per_page * bsize) if eff_mode == "full-vision" else batch_lines_tsv
     virt_rows_map: Dict[str, List[dict]] = {}
     virt_sec_map: Dict[str, List[dict]] = {}
@@ -1438,18 +1438,59 @@ def cmd_sheets(args: argparse.Namespace) -> None:
             font_specimen_path = out_dir / "font_specimen.png"
             sp_im.save(font_specimen_path)
             med_h = int(round(float(np.median(h_vals)))) if h_vals else None
+            med_y2 = int(round(float(np.median(y2_vals)))) if y2_vals else None
+            med_rgb_sp = [int(round(x)) for x in np.median(fill_rgbs, axis=0)] if fill_rgbs else None
             # At 1080p, canonical bilingual 方正粗圆_GBK 75/50 is ~100-130px tall; single-line CJK is ~55-75px
             scale_1080 = ch / 1080.0
             med_h_1080 = round(med_h / scale_1080, 1) if (med_h is not None and scale_1080 > 0) else None
+            font_sig = {
+                "canvas": [cw, ch],
+                "median_bbox_h_px": med_h,
+                "median_y2_px": med_y2,
+                "median_fill_rgb": med_rgb_sp,
+            }
+            matches_season_baseline = False
+            season_baseline_ep = None
+            sm_cand = getattr(args, "season_manifest", None)
+            if not sm_cand:
+                auto_sm = out_dir.resolve().parent.parent / "season_manifest.json"
+                if auto_sm.is_file():
+                    sm_cand = str(auto_sm)
+            if sm_cand and Path(sm_cand).is_file():
+                try:
+                    sm_doc = json.loads(Path(sm_cand).read_text(encoding="utf-8-sig"))
+                    fb = sm_doc.get("season_font_baseline")
+                    if (
+                        isinstance(fb, dict)
+                        and fb.get("canvas") == [cw, ch]
+                        and fb.get("median_bbox_h_px") is not None and med_h is not None
+                        and fb.get("median_y2_px") is not None and med_y2 is not None
+                        and abs(int(fb["median_bbox_h_px"]) - med_h) <= 4
+                        and abs(int(fb["median_y2_px"]) - med_y2) <= 3
+                    ):
+                        rgb_b = fb.get("median_fill_rgb")
+                        rgb_ok = True if (not rgb_b or not med_rgb_sp) else max(abs(a - b) for a, b in zip(rgb_b, med_rgb_sp)) <= 8
+                        if rgb_ok:
+                            matches_season_baseline = True
+                            season_baseline_ep = fb.get("episode")
+                except Exception:
+                    pass
             font_diag = {
                 "specimen_png": str(font_specimen_path.resolve()),
                 "samples_count": len(spec_picks),
                 "median_bbox_h_px": med_h,
                 "median_bbox_h_1080_norm": med_h_1080,
+                "font_signature": font_sig,
+                "matches_season_baseline": matches_season_baseline,
+                "season_baseline_episode": season_baseline_ep,
                 "note": (
-                    "Inspect font_specimen.png at 1:1. If already 方正粗圆_GBK 75/50, use default retypeset_mode='edits_only' "
-                    "(lossless PDS remap). If non-方正粗圆 font (e.g. Source Han Sans / SimHei / Traditional BD PGS), "
-                    "use retypeset_mode='all_bottom_dialogue' + retypeset_source to rebuild all bottom lines while keeping 100% top FX."
+                    f"Matches confirmed season baseline ({season_baseline_ep}); safe to skip re-reading font_specimen.png."
+                    if matches_season_baseline
+                    else (
+                        "Inspect font_specimen.png at 1:1. If already 方正粗圆_GBK 75/50, use default retypeset_mode='edits_only' "
+                        "(lossless PDS remap). If non-方正粗圆 font (e.g. Source Han Sans / SimHei / Traditional BD PGS), "
+                        "use retypeset_mode='all_bottom_dialogue' + retypeset_source to rebuild all bottom lines while keeping 100% top FX."
+                    )
                 ),
             }
 
@@ -1729,14 +1770,30 @@ def cmd_proof_sheet(args: argparse.Namespace) -> None:
                     "note": "OCR accuracy sanity check",
                 })
 
-    # Render crisp 1-2 page confirmation sheets
-    font_sm = load_ui_font(16, bold=False)
-    font_bd = load_ui_font(18, bold=True)
+    # Render crisp compact bitmap confirmation sheets (trimmed empty margins, ~40% fewer pixels)
+    font_sm = load_ui_font(15, bold=False)
+    font_bd = load_ui_font(17, bold=True)
     per_page = max(5, int(args.per_page))
-    row_h, width, hdr_h = 104, 1850, 40
+    row_h, width, hdr_h = 82, 1420, 36
     proof_pages: List[str] = []
     proof_index: List[dict] = []
     tot_p = max(1, (len(proof_items) + per_page - 1) // per_page)
+
+    def _clip_proof_txt(draw_obj: ImageDraw.ImageDraw, text: str, font_obj, max_px: int = 560) -> str:
+        s = str(text or "").replace("\n", " ")
+        try:
+            if draw_obj.textlength(s, font=font_obj) <= max_px:
+                return s
+            lo, hi = 0, len(s)
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                if draw_obj.textlength(s[:mid] + "…", font=font_obj) <= max_px:
+                    lo = mid
+                else:
+                    hi = mid - 1
+            return (s[:lo] + "…") if lo > 0 else "…"
+        except Exception:
+            return s[:56] + ("…" if len(s) > 56 else "")
 
     for p_idx in range(0, len(proof_items), per_page):
         chunk = proof_items[p_idx : p_idx + per_page]
@@ -1745,8 +1802,8 @@ def cmd_proof_sheet(args: argparse.Namespace) -> None:
         sh = Image.new("RGB", (width, hdr_h + row_h * len(chunk)), (18, 22, 30))
         dr = ImageDraw.Draw(sh)
         dr.text(
-            (12, 10),
-            f"{Path(args.sup).name} — Bitmap Proof Sheet {p_num:02d}/{tot_p:02d} (Verify real SUP bitmap vs OCR/Edit; drop OCR false positives)",
+            (10, 8),
+            f"{Path(args.sup).name} — Bitmap Proof {p_num:02d}/{tot_p:02d} (Verify real SUP bitmap vs OCR/Edit; drop OCR false positives)",
             fill=(140, 255, 190), font=font_bd,
         )
         for ri, it in enumerate(chunk):
@@ -1754,20 +1811,20 @@ def cmd_proof_sheet(args: argparse.Namespace) -> None:
             dr.rectangle([0, y0, width, y0 + row_h - 1], fill=it["bg"])
             dr.line([0, y0, width, y0], fill=(54, 62, 76))
             hdr = f"[{it['badge']}] e{it['sup_event_id']} r{it['ref_id']} {it['tc']}"
-            dr.text((10, y0 + 5), hdr[:96], fill=it["color"], font=font_sm)
-            dr.text((10, y0 + 29), f"REF : {str(it['ref_text'])[:88]}", fill=(235, 242, 255), font=font_sm)
-            dr.text((10, y0 + 53), f"OCR : {str(it['ocr_text'])[:88]}", fill=(165, 205, 235), font=font_sm)
+            dr.text((8, y0 + 3), _clip_proof_txt(dr, hdr, font_sm, 560), fill=it["color"], font=font_sm)
+            dr.text((8, y0 + 22), _clip_proof_txt(dr, f"REF : {it['ref_text']}", font_sm, 560), fill=(235, 242, 255), font=font_sm)
+            dr.text((8, y0 + 41), _clip_proof_txt(dr, f"OCR : {it['ocr_text']}", font_sm, 560), fill=(165, 205, 235), font=font_sm)
             if it["proposed_zh"]:
-                dr.text((10, y0 + 77), f"EDIT: {str(it['proposed_zh'])[:78]} ({str(it['note'])[:28]})", fill=(255, 230, 150), font=font_sm)
+                dr.text((8, y0 + 60), _clip_proof_txt(dr, f"EDIT: {it['proposed_zh']} ({it['note']})", font_sm, 560), fill=(255, 230, 150), font=font_sm)
             dlg = it["dlg"]
             if dlg is not None:
                 im_b, _ = render_objs_rgba(dlg["bot_objs"], dlg["pal"])
-                sc = min(1.0, 990 / max(1, im_b.width), (row_h - 10) / max(1, im_b.height))
+                sc = min(1.0, 820 / max(1, im_b.width), (row_h - 8) / max(1, im_b.height))
                 if sc < 1.0:
                     im_b = im_b.resize((max(1, int(im_b.width * sc)), max(1, int(im_b.height * sc))), Image.LANCZOS)
-                box = Image.new("RGB", (im_b.width + 8, im_b.height + 6), (36, 42, 54))
-                box.paste(im_b, (4, 3), im_b)
-                sh.paste(box, (840, y0 + (row_h - box.height) // 2))
+                box = Image.new("RGB", (im_b.width + 6, im_b.height + 4), (36, 42, 54))
+                box.paste(im_b, (3, 2), im_b)
+                sh.paste(box, (584, y0 + (row_h - box.height) // 2))
             proof_index.append({
                 "page": p_file,
                 "category": it["category"],
@@ -1983,6 +2040,9 @@ def cmd_merge_batches(args: argparse.Namespace) -> None:
             full_text_rows = None
 
     # Enrich edits emitted with bare `row_idx` (from ultra-compact 4-col TSV) using ground-truth index
+    row_by_ev: Dict[int, dict] = {
+        int(r["sup_event_id"]): r for r in (full_text_rows or []) if r.get("sup_event_id") is not None
+    }
     for ed in merged_edits:
         if ed.get("row_idx") is not None and int(ed["row_idx"]) in row_by_idx:
             rr = row_by_idx[int(ed["row_idx"])]
@@ -1998,6 +2058,51 @@ def cmd_merge_batches(args: argparse.Namespace) -> None:
                 orig_en = rr.get("ocr_en") or rr.get("ref_text") or ""
                 if orig_en:
                     ed["en"] = orig_en
+
+    # 0-token Path A SUP OCR whitespace/punctuation false-positive filter:
+    # RapidOCR systematically drops Chinese spaces & trailing punctuation; auto-drop pure space/punct
+    # edits before proof-sheet so visual proof stays lean (never drops semantic/term/diacritic/forced edits).
+    dropped_ocr_punct: List[dict] = []
+    if (
+        manifest.get("sup")
+        and manifest.get("ocr_performed")
+        and not getattr(args, "keep_ocr_punct_edits", False)
+        and full_text_rows
+    ):
+        _strip_punct_re = re.compile(r"[\s，。！？、：；…—\-–·,.!?;:'\"“”‘’（）()\[\]【】《》/\\]+")
+        _soft_kinds = {"", "punctuation", "typo", "wording", "polish", "grammar"}
+        kept_edits = []
+        for ed in merged_edits:
+            rr = (
+                row_by_idx.get(int(ed["row_idx"])) if ed.get("row_idx") is not None
+                else (row_by_ev.get(int(ed["sup_event_id"])) if ed.get("sup_event_id") is not None else None)
+            )
+            vk = str(ed.get("verify_kind") or "").strip().lower()
+            is_f_hit = bool(
+                (ed.get("sup_event_id") is not None and int(ed["sup_event_id"]) in forced_ev_ids)
+                or (ed.get("ref_id") is not None and int(ed["ref_id"]) in forced_ref_ids)
+            )
+            if rr is not None and vk in _soft_kinds and not is_f_hit and not ed.get("needs_audio"):
+                ocr_zh = str(rr.get("ocr_zh") or "").strip()
+                prop_zh = str(ed.get("zh") or "").strip()
+                ocr_en = str(rr.get("ocr_en") or "").strip()
+                prop_en = str(ed.get("en") or "").strip()
+                c_oz = _strip_punct_re.sub("", ocr_zh)
+                c_pz = _strip_punct_re.sub("", prop_zh)
+                c_oe = _strip_punct_re.sub("", ocr_en).lower()
+                c_pe = _strip_punct_re.sub("", prop_en).lower()
+                en_same = (not prop_en) or (not ocr_en) or (c_pe == c_oe)
+                if c_oz and c_pz and c_oz == c_pz and en_same:
+                    dropped_ocr_punct.append({
+                        "row_idx": ed.get("row_idx"),
+                        "sup_event_id": ed.get("sup_event_id"),
+                        "ocr_zh": ocr_zh,
+                        "proposed_zh": prop_zh,
+                        "note": ed.get("note", ""),
+                    })
+                    continue
+            kept_edits.append(ed)
+        merged_edits = kept_edits
 
     # Auto-merge 0-token deterministic autofixes (e.g. missing Latin diacritics, stray HTML tags) unless batch already edited that row
     autofix_merged_count = 0
@@ -2210,6 +2315,8 @@ def cmd_merge_batches(args: argparse.Namespace) -> None:
         "edits": merged_edits,
         "inserts": merged_inserts,
         "autofix_edits_merged_count": autofix_merged_count,
+        "dropped_ocr_punct_false_positives_count": len(dropped_ocr_punct),
+        "dropped_ocr_punct_false_positives_sample": dropped_ocr_punct[:10],
         "audio_verification_required_count": len(disputed_items),
         "audio_tier_summary": {
             "deterministic_edits_skipped_audio": det_edit_cnt,
@@ -2263,6 +2370,7 @@ def cmd_merge_batches(args: argparse.Namespace) -> None:
             "coverage": merged_doc["coverage"],
             "edits_count": len(merged_edits),
             "inserts_count": len(merged_inserts),
+            "dropped_ocr_punct_false_positives_count": len(dropped_ocr_punct),
             "audio_verification_required_count": len(disputed_items),
             "audio_tier_summary": merged_doc["audio_tier_summary"],
             "spot_escalation": escalation_info,
@@ -3329,6 +3437,18 @@ def cmd_season_rollup(args: argparse.Namespace) -> None:
             ep["terms_rolled_up_count"] = touched
             break
 
+    # Record season_font_baseline on first rolled-up episode (allows E02+ to skip redundant font_specimen.png reads)
+    if not manifest.get("season_font_baseline") and merged_p is not None:
+        asum_p = merged_p.resolve().parent / "audit" / "audit_summary.json"
+        if asum_p.is_file():
+            try:
+                asum_d = json.loads(asum_p.read_text(encoding="utf-8-sig"))
+                fsig = (asum_d.get("font_diagnostics") or {}).get("font_signature")
+                if isinstance(fsig, dict) and fsig.get("median_bbox_h_px") is not None:
+                    manifest["season_font_baseline"] = {"episode": args.episode, **fsig}
+            except Exception:
+                pass
+
     reg_path, gloss_path, conflicts_path, season_glossary, conflicts, waived = _save_season_outputs(
         manifest_p, manifest, registry, args.resolved_terms, episode_rolled_up=args.episode,
     )
@@ -3497,7 +3617,8 @@ def main() -> None:
     p3.add_argument("sup", help="Source .sup file")
     p3.add_argument("--out-dir", required=True, help="Output directory for audit_index.json, prescan_summary.json & review_batches.json")
     p3.add_argument("--review-mode", choices=["review", "spot", "full-vision", "style-only"], default="review", help="Audit mode: review (default: 0-token RapidOCR + compact TSV), spot (fast 40-row TSV or --spot-vision PNGs), full-vision, style-only")
-    p3.add_argument("--batch-lines", type=int, default=500, help="Lines per compact TSV batch in `review` mode (default 500 -> ~2-3 batches/film)")
+    p3.add_argument("--batch-lines", type=int, default=900, help="Lines per compact TSV batch in `review` mode (default 900 -> 1 batch/episode, 1-2 batches/film)")
+    p3.add_argument("--season-manifest", help="Optional season_manifest.json to compare font_signature against season baseline")
     p3.add_argument("--spot-samples", type=int, default=40, help="Target stratified sample lines in `spot` mode (default 40)")
     p3.add_argument("--spot-vision", action="store_true", help="Force 1-2 PNG sheets (`spot_p*.png`) instead of fast 40-row TSV in `spot` mode")
     p3.add_argument("--all-nonbot-png", action="store_true", help="Render ALL non-bottom clusters as PNGs instead of 0-token ad-filtered confirmation PNGs")
@@ -3528,7 +3649,7 @@ def main() -> None:
     p_ps.add_argument("--out-dir", required=True, help="Output directory for proof_p*.png & proof_decisions_template.json")
     p_ps.add_argument("--max-low-ocr", type=int, default=30, help="Max low-OCR-confidence rows to include (default 30)")
     p_ps.add_argument("--sanity-samples", type=int, default=6, help="Extra evenly-spaced sanity rows to verify OCR quality (default 6)")
-    p_ps.add_argument("--per-page", type=int, default=20, help="Rows per proof PNG page (default 20)")
+    p_ps.add_argument("--per-page", type=int, default=26, help="Rows per compact proof PNG page (default 26)")
     p_ps.add_argument("--json", action="store_true", help="Emit machine-readable JSON to stdout")
     p_ps.set_defaults(func=cmd_proof_sheet)
 
@@ -3546,6 +3667,7 @@ def main() -> None:
     p_mb.add_argument("--no-escalate", action="store_true", help="Do not block with SPOT_ESCALATE_TO_REVIEW if `spot` mode exceeds defect threshold")
     p_mb.add_argument("--max-batch-pages", type=int, default=5, help="Max sheets allowed per review batch (default 5)")
     p_mb.add_argument("--allow-large-batch", action="store_true", help="Allow batches larger than --max-batch-pages")
+    p_mb.add_argument("--keep-ocr-punct-edits", action="store_true", help="Disable 0-token Path A SUP OCR whitespace/punctuation false-positive filter")
     p_mb.add_argument("--json", action="store_true", help="Emit machine-readable JSON to stdout")
     p_mb.set_defaults(func=cmd_merge_batches)
 

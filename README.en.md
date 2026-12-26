@@ -66,7 +66,7 @@ Powered by **22 deterministic Python modules**, the macro orchestrator `sub_pipe
 
 | Mode | Best For | Est. Token Savings | Automation & Quality Gates |
 | :--- | :--- | :---: | :--- |
-| **`review` (Default)** | Third-party / fansub / unverified subtitles (`SUP`, `ASS`, `SRT`) | **−90% to −95%** | 100% full-film coverage across 2–3 self-contained 500-line TSVs (`Flash` subagents) + 1–2 PNG SUP bitmap proof + Tier-2 audio gate |
+| **`review` (Default)** | Third-party / fansub / unverified subtitles (`SUP`, `ASS`, `SRT`) | **−92% to −97%** | 100% full-film coverage across 1–2 self-contained 900-line TSVs (`Flash` subagents) + 0-token OCR space/punct false-positive filter + compact SUP bitmap proof + Tier-2 audio gate |
 | **`spot`** | Trusted / already-calibrated subtitles | **−95% to −98%** | Full sync, recolor/retypeset, ad-strip & FX protection + 1 stratified 40-row TSV (0 spot PNGs); auto-escalates (`SPOT_ESCALATE_TO_REVIEW`) if `≥ 3` serious defects or `≥ 8%` defect rate |
 | **`style-only`** | Fully trusted translation & timing | **−98%+** | Skips translation review; runs full sync, styling, ad-stripping, FX protection & 5-Gate validation |
 | **`full-vision`** | No RapidOCR or heavily stylized overlapping bitmaps | Baseline (`100%`) | Legacy 100% PNG sheets / 120-line JSON batches for extreme visual edge cases |

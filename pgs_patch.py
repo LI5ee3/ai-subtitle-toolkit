@@ -1257,16 +1257,16 @@ def run_validate(
 
     missing_targets = []
     if targets:
-        per = 25
-        row_h, width = 84, 1850
+        per = 30
+        row_h, width = 72, 1440
         for pi in range(0, len(targets), per):
             chunk = targets[pi : pi + per]
             pnum = pi // per + 1
-            sh = Image.new("RGB", (width, 38 + row_h * len(chunk)), (18, 22, 30))
+            sh = Image.new("RGB", (width, 36 + row_h * len(chunk)), (18, 22, 30))
             dr = ImageDraw.Draw(sh)
-            dr.text((12, 8), f"FINAL OUTPUT SUP Decoded Edits & Inserts — Page {pnum} ({pi + 1}..{pi + len(chunk)}/{len(targets)})", fill=(140, 255, 160), font=font_bd)
+            dr.text((10, 8), f"FINAL OUTPUT SUP Decoded Edits & Inserts — Page {pnum} ({pi + 1}..{pi + len(chunk)}/{len(targets)})", fill=(140, 255, 160), font=font_bd)
             for ri, (kind, t_ref, zh, en, note) in enumerate(chunk):
-                y0 = 38 + ri * row_h
+                y0 = 36 + ri * row_h
                 bg = (22, 38, 34) if kind == "INS" else ((26, 31, 42) if ri % 2 == 0 else (20, 24, 34))
                 dr.rectangle([0, y0, width, y0 + row_h - 1], fill=bg)
                 dr.line([0, y0, width, y0], fill=(50, 58, 72))
@@ -1277,20 +1277,20 @@ def run_validate(
                 ]
                 if not cands:
                     missing_targets.append({"kind": kind, "t_ref": round(t_ref, 3), "zh": zh})
-                    dr.text((10, y0 + 24), _fit_text(dr, f"[{kind}] MISSING AT {fmt_tc(t_ref)} | {zh}", font_bd, 812), fill=(255, 90, 90), font=font_bd)
+                    dr.text((8, y0 + 22), _fit_text(dr, f"[{kind}] MISSING AT {fmt_tc(t_ref)} | {zh}", font_bd, 588), fill=(255, 90, 90), font=font_bd)
                     continue
                 ev_b = min(cands, key=lambda e: abs(e["start"] / 90000.0 - t_ref))
                 bot_o, _ = partition_event_objs(ev_b, box_cfg, canvas_h=ch)
                 im, bb = render_objs_rgba(bot_o, ev_b["pal"])
-                dr.text((10, y0 + 4), _fit_text(dr, f"[{kind}] out e{ev_b['id']} {fmt_tc(ev_b['start'] / 90000.0)} | {note}", font_sm, 812), fill=(255, 220, 120) if kind == "EDIT" else (120, 255, 170), font=font_sm)
-                dr.text((10, y0 + 29), _fit_text(dr, f"EXP ZH: {zh}", font_sm, 812), fill=(235, 242, 255), font=font_sm)
-                dr.text((10, y0 + 54), _fit_text(dr, f"EXP EN: {en}  bbox={bb}", font_sm, 812), fill=(155, 185, 215), font=font_sm)
-                sc_im = min(1.0, 990 / max(1, im.width), (row_h - 8) / max(1, im.height))
+                dr.text((8, y0 + 3), _fit_text(dr, f"[{kind}] out e{ev_b['id']} {fmt_tc(ev_b['start'] / 90000.0)} | {note}", font_sm, 588), fill=(255, 220, 120) if kind == "EDIT" else (120, 255, 170), font=font_sm)
+                dr.text((8, y0 + 25), _fit_text(dr, f"EXP ZH: {zh}", font_sm, 588), fill=(235, 242, 255), font=font_sm)
+                dr.text((8, y0 + 47), _fit_text(dr, f"EXP EN: {en}  bbox={bb}", font_sm, 588), fill=(155, 185, 215), font=font_sm)
+                sc_im = min(1.0, 820 / max(1, im.width), (row_h - 8) / max(1, im.height))
                 if sc_im < 1.0:
                     im = im.resize((max(1, int(im.width * sc_im)), max(1, int(im.height * sc_im))), Image.LANCZOS)
                 box = Image.new("RGB", (im.width + 6, im.height + 4), (36, 42, 54))
                 box.paste(im, (3, 2), im)
-                sh.paste(box, (835, y0 + (row_h - box.height) // 2))
+                sh.paste(box, (608, y0 + (row_h - box.height) // 2))
             p_out = val_dir / f"val_edits_p{pnum}.png"
             sh.save(p_out)
             visual_sheets.append(str(p_out.resolve()))
@@ -1309,7 +1309,7 @@ def run_validate(
     if grid_frames:
         cols = 2
         rows_n = (len(grid_frames) + cols - 1) // cols
-        tw, th = 960, 540
+        tw, th = 768, 432
         g_im = Image.new("RGB", (cols * tw, 40 + rows_n * (th + 28)), (18, 22, 30))
         dr2 = ImageDraw.Draw(g_im)
         dr2.text((14, 10), f"FINAL OUTPUT SUP — First Frame, Mixed Frames & Protected FX ({len(grid_frames)} frames)", fill=(140, 255, 160), font=font_bd)

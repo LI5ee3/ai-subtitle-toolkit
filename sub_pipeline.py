@@ -352,8 +352,8 @@ def cmd_prepare(args: argparse.Namespace) -> None:
         if video_p is not None and not args.skip_fx_check and int(sh_res.get("nonbot_clusters") or 0) > 0:
             fx_dir = scratch / "fx_check"
             rc_fx, fx_res, _ = _run_tool("pgs_fx_check.py", [
-                "check", str(video_p), str(active_sub),
-                "--render-mode", "flagged", "--ok-samples", "6",
+                "check", str(video_p), str(build_in_sup),
+                "--render-mode", "flagged", "--ok-samples", "2",
                 "--per-page", "4", "--workers", "4",
                 "--out-dir", str(fx_dir), "--json",
             ])
@@ -362,6 +362,8 @@ def cmd_prepare(args: argparse.Namespace) -> None:
                     "status": fx_res.get("status"),
                     "total_fx_clusters": fx_res.get("total_fx_clusters"),
                     "flagged_clusters_count": fx_res.get("flagged_clusters_count"),
+                    "deduped_flagged_clusters": fx_res.get("deduped_flagged_clusters"),
+                    "soft_jitter_clusters_count": fx_res.get("soft_jitter_clusters_count"),
                     "align_pages": fx_res.get("align_pages"),
                     "edge_pages": fx_res.get("edge_pages"),
                     "report_path": fx_res.get("report_path"),
@@ -371,6 +373,7 @@ def cmd_prepare(args: argparse.Namespace) -> None:
         if color_cls == "HDR_PQ_LIKELY":
             warnings.append("HDR_PQ_LIKELY palette detected! STOP and confirm PQ nit warning before choosing recolor_mode.")
 
+        font_match_season = bool((sh_res.get("font_diagnostics") or {}).get("matches_season_baseline"))
         art = sh_res.get("artifacts") or {}
         extra_state = {
             "status": "READY_FOR_REVIEW",
@@ -379,15 +382,21 @@ def cmd_prepare(args: argparse.Namespace) -> None:
             "review_batches": art.get("review_batches"),
             "suggested_strip_regions": art.get("suggested_strip_regions"),
             "font_specimen": art.get("font_specimen"),
+            "font_specimen_matches_season_baseline": font_match_season,
             "presplit": presplit_info,
             "fx_check": fx_summary,
             "color_range": color_cls,
         }
+        font_step_hint = (
+            "font_specimen matches confirmed season baseline (skip re-reading)"
+            if font_match_season
+            else "inspect `font_specimen.png`"
+        )
         if args.review_mode == "review":
             next_actions = [
                 f"Dispatch 1 `flash` subagent per TSV batch ({len(art.get('tsv_batches') or [])} batch(es)): {art.get('tsv_batches')}",
                 f"Run `python pgs_audit.py merge-batches --manifest \"{art.get('review_batches')}\" --out \"{scratch / 'merged_findings.json'}\" --disputed-out \"{scratch / 'disputed_clips.json'}\" --json`",
-                f"Run `python pgs_audit.py proof-sheet \"{active_sub}\" --merged \"{scratch / 'merged_findings.json'}\" --audit-dir \"{audit_dir}\" --out-dir \"{scratch / 'proof'}\" --json` and inspect 1-2 proof PNGs + `font_specimen.png`",
+                f"Run `python pgs_audit.py proof-sheet \"{active_sub}\" --merged \"{scratch / 'merged_findings.json'}\" --audit-dir \"{audit_dir}\" --out-dir \"{scratch / 'proof'}\" --json` and inspect proof PNGs ({font_step_hint})",
                 f"If `disputed_clips.json` is non-empty, verify clips via `pgs_audit.py clip --from-json \"{scratch / 'disputed_clips.json'}\" --proof-json \"{scratch / 'proof' / 'proof_decisions.json'}\"`; then run `python sub_pipeline.py finalize --state \"{state_path}\" --out <FINAL.sup> --json`",
             ]
         elif args.review_mode == "spot":
@@ -398,7 +407,7 @@ def cmd_prepare(args: argparse.Namespace) -> None:
             ]
         else:
             next_actions = [
-                f"Inspect `font_specimen.png` & any `nonbot_pages`, then run `python sub_pipeline.py finalize --state \"{state_path}\" --out <FINAL.sup> --json`"
+                f"Inspect any `nonbot_pages` ({font_step_hint}), then run `python sub_pipeline.py finalize --state \"{state_path}\" --out <FINAL.sup> --json`"
             ]
 
         audit_compact = {
@@ -412,6 +421,7 @@ def cmd_prepare(args: argparse.Namespace) -> None:
             "spot_pages": art.get("spot_pages"),
             "nonbot_pages": art.get("nonbot_pages"),
             "font_specimen": art.get("font_specimen"),
+            "font_specimen_matches_season_baseline": font_match_season,
             "suggested_strip_regions": art.get("suggested_strip_regions"),
             "review_batches": art.get("review_batches"),
         }
@@ -804,7 +814,7 @@ def main() -> None:
     p1.add_argument("--glossary", help="Optional JSON glossary ({'SourceTerm': '大陆官译'})")
     p1.add_argument("--source-audio-lang", default="und", help="Override detected original audio language")
     p1.add_argument("--fps", help="Override detected video FPS (for ASS->SUP compilation)")
-    p1.add_argument("--batch-lines", type=int, default=500, help="Lines per compact TSV batch (default 500)")
+    p1.add_argument("--batch-lines", type=int, default=900, help="Lines per compact TSV batch (default 900 -> 1/episode, 1-2/film)")
     p1.add_argument("--spot-samples", type=int, default=40, help="Stratified spot samples in `spot` mode (default 40)")
     p1.add_argument("--spot-vision", action="store_true", help="Force PNG sheets in SUP `spot` mode instead of fast TSV")
     p1.add_argument("--strip-ads", action="store_true", help="Path B: strip fansub ad/credit lines")

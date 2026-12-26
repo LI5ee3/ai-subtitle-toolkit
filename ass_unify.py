@@ -339,7 +339,7 @@ def export_text_batches(
     mode = str(review_mode or "review").strip().lower()
     if mode not in ("review", "spot", "full"):
         mode = "review"
-    eff_lines_per_batch = int(lines_per_batch) if lines_per_batch is not None else (500 if mode == "review" else 120)
+    eff_lines_per_batch = int(lines_per_batch) if lines_per_batch is not None else (900 if mode == "review" else 120)
 
     resolved_origin, ref_lang = read_ref_metadata(ref_path, explicit_origin=ref_origin)
     ref_cues = parse_ref_sub(ref_path) if ref_path else []
@@ -679,7 +679,7 @@ def main() -> None:
     ap.add_argument("--target-rgb", help="Target dialogue fill color ('sdr'=#E8E4E4, 'hdr'=#B6B2B2, or '#RRGGBB'; overrides plan.target_rgb)")
     ap.add_argument("--strict-audio", action="store_true", help="Hard-enforce audio verification on --plan")
     ap.add_argument("--export-batches", help="Export pure-text AI Agent review batches into this directory")
-    ap.add_argument("--review-mode", choices=["review", "spot", "full"], default="review", help="Batch export mode: review (default: compact TSV 500 lines/batch + 0-token pre-scan), spot (1 tiny stratified spot TSV), full (legacy 120-line JSON)")
+    ap.add_argument("--review-mode", choices=["review", "spot", "full"], default="review", help="Batch export mode: review (default: compact TSV 900 lines/batch + 0-token pre-scan), spot (1 tiny stratified spot TSV), full (legacy 120-line JSON)")
     ap.add_argument("--spot-samples", type=int, default=40, help="Target stratified sample lines in `spot` mode (default 40)")
     ap.add_argument("--ref", help="Optional official reference .srt/.ass for --export-batches alignment")
     ap.add_argument("--ref-origin", choices=["text", "pgs_ocr", "unknown"], help="Override reference origin (auto-read from <ref>.meta.json if omitted)")
@@ -687,7 +687,7 @@ def main() -> None:
     ap.add_argument("--forced-ref", help="Optional Forced .srt/.ass path to tag non-primary-language dialogue rows")
     ap.add_argument("--source-audio-lang", default="und", help="Original spoken audio language code (e.g. eng, jpn, kor, chi)")
     ap.add_argument("--glossary", help="Optional JSON glossary ({'SourceTerm': '大陆官译'}) injected into all text batches")
-    ap.add_argument("--batch-lines", type=int, default=None, help="Lines per text batch (default: 500 in `review` mode, 120 in `full` mode)")
+    ap.add_argument("--batch-lines", type=int, default=None, help="Lines per text batch (default: 900 in `review` mode, 120 in `full` mode)")
     ap.add_argument("--no-skip-trivial", action="store_true", help="Keep uncontested 1-2 word trivial interjections (Yes/No/Okay) in review TSV")
     ap.add_argument("--no-autofix", action="store_true", help="Disable 0-token deterministic auto-fixes (missing diacritics, stray HTML tags)")
     ap.add_argument("--font-dir", help="Directory containing 方正粗圆_GBK.ttf (for --verify)")

@@ -225,7 +225,9 @@ def cmd_check(args: argparse.Namespace) -> None:
 
     # 2. Phase 1: Fast 0-token temporal/geometry audit across 100% of clusters (no high-res frame grabs yet)
     render_mode = str(getattr(args, "render_mode", "flagged") or "flagged").strip().lower()
-    ok_samples_cap = max(0, int(getattr(args, "ok_samples", 6)))
+    ok_samples_cap = max(0, int(getattr(args, "ok_samples", 2)))
+    max_per_pattern = max(0, int(getattr(args, "max_per_pattern", 4)))
+    shift_thresh_ms = float(getattr(args, "shift_thresh_ms", 150.0))
     render_w, render_h = args.frame_w, int(round(args.frame_w * ch / cw))
     sx, sy = render_w / cw, render_h / ch
 
@@ -247,6 +249,7 @@ def cmd_check(args: argparse.Namespace) -> None:
             near_e = min(cuts_e, key=lambda x: abs(x["cut_minus_sup_ms"])) if cuts_e else None
 
         flags = []
+        soft_flags = []
         if c["has_flat_mixed"]:
             flags.append("FLAT_MIXED")
         if not is_top_bar and (c["min_x"] <= 15 or c["max_x2"] >= cw - 15):
@@ -255,9 +258,11 @@ def cmd_check(args: argparse.Namespace) -> None:
             flags.append("ISOLATED_TALL_GLYPH")
         if not is_top_bar:
             if near_s and 50.0 < abs(near_s["cut_minus_sup_ms"]) <= 450.0:
-                flags.append(f"START_SHIFT({near_s['cut_minus_sup_ms']:+.0f}ms)")
+                tag_s = f"START_SHIFT({near_s['cut_minus_sup_ms']:+.0f}ms)"
+                (flags if abs(near_s["cut_minus_sup_ms"]) > shift_thresh_ms else soft_flags).append(tag_s)
             if near_e and 50.0 < abs(near_e["cut_minus_sup_ms"]) <= 450.0:
-                flags.append(f"END_SHIFT({near_e['cut_minus_sup_ms']:+.0f}ms)")
+                tag_e = f"END_SHIFT({near_e['cut_minus_sup_ms']:+.0f}ms)"
+                (flags if abs(near_e["cut_minus_sup_ms"]) > shift_thresh_ms else soft_flags).append(tag_e)
 
         s_txt = "lyric-bar" if (is_top_bar and near_s is None) else (f"{near_s['cut_minus_sup_ms']:+.0f}ms (d={near_s['diff']})" if near_s else "mid-shot")
         e_txt = "lyric-bar" if (is_top_bar and near_e is None) else (f"{near_e['cut_minus_sup_ms']:+.0f}ms (d={near_e['diff']})" if near_e else "mid-shot")
@@ -269,6 +274,7 @@ def cmd_check(args: argparse.Namespace) -> None:
             "s_txt": s_txt,
             "e_txt": e_txt,
             "flags": flags,
+            "soft_flags": soft_flags,
             "report": {
                 "cluster_id": cid,
                 "category": category,
@@ -279,6 +285,7 @@ def cmd_check(args: argparse.Namespace) -> None:
                 "bbox_union": bbox_u,
                 "nearest_start_cut": near_s, "nearest_end_cut": near_e,
                 "flags": flags,
+                "soft_flags": soft_flags,
             },
         }
 
@@ -297,8 +304,36 @@ def cmd_check(args: argparse.Namespace) -> None:
 
     # Select which clusters actually render high-res align/edge PNGs:
     # - `all`: every cluster
-    # - `flagged` (default): ALL flagged clusters + up to `ok_samples_cap` distributed OK sanity clusters
+    # - `flagged` (default): representative flagged clusters (capped per repeated anomaly signature
+    #   by `--max-per-pattern`) + up to `ok_samples_cap` distributed OK sanity clusters
+    def _flag_pattern_key(fl_list: Sequence[str]) -> Tuple[str, ...]:
+        parts = []
+        for f in fl_list:
+            if f.startswith("START_SHIFT("):
+                parts.append("START_SHIFT+" if "(+" in f else "START_SHIFT-")
+            elif f.startswith("END_SHIFT("):
+                parts.append("END_SHIFT+" if "(+" in f else "END_SHIFT-")
+            else:
+                parts.append(f)
+        return tuple(sorted(set(parts)))
+
+    def _cap_flagged_metas(metas: List[dict], cap: int) -> set:
+        if cap <= 0:
+            return {m["cid"] for m in metas}
+        by_pat: Dict[Tuple[str, ...], List[dict]] = {}
+        for m in metas:
+            by_pat.setdefault(_flag_pattern_key(m["flags"]), []).append(m)
+        picked: set = set()
+        for grp in by_pat.values():
+            if len(grp) <= cap:
+                picked.update(m["cid"] for m in grp)
+            else:
+                for si in sorted(set(int(i) for i in np.linspace(0, len(grp) - 1, cap))):
+                    picked.add(grp[si]["cid"])
+        return picked
+
     ordered_meta = [audited_by_cid[c["cluster_id"]] for c in clusters_use]
+    deduped_flagged_count = 0
     if render_mode == "all":
         render_align_cids = {m["cid"] for m in ordered_meta}
         render_edge_cids = {
@@ -306,7 +341,9 @@ def cmd_check(args: argparse.Namespace) -> None:
             if len(m["cluster"]["events"]) >= 3 and not args.no_edges and not m["is_top_bar"]
         }
     else:
-        flagged_cids = {m["cid"] for m in ordered_meta if m["flags"]}
+        all_flagged_metas = [m for m in ordered_meta if m["flags"]]
+        flagged_cids = _cap_flagged_metas(all_flagged_metas, max_per_pattern)
+        deduped_flagged_count = max(0, len(all_flagged_metas) - len(flagged_cids))
         ok_metas = [m for m in ordered_meta if not m["flags"]]
         ok_align_cids: set = set()
         if ok_metas and ok_samples_cap > 0:
@@ -314,10 +351,11 @@ def cmd_check(args: argparse.Namespace) -> None:
                 ok_align_cids.add(ok_metas[si]["cid"])
         render_align_cids = flagged_cids | ok_align_cids
 
-        anim_flagged = {
-            m["cid"] for m in ordered_meta
+        anim_flagged_metas = [
+            m for m in ordered_meta
             if m["flags"] and len(m["cluster"]["events"]) >= 3 and not args.no_edges and not m["is_top_bar"]
-        }
+        ]
+        anim_flagged = _cap_flagged_metas(anim_flagged_metas, max_per_pattern)
         anim_ok = [
             m for m in ordered_meta
             if not m["flags"] and len(m["cluster"]["events"]) >= 3 and not args.no_edges and not m["is_top_bar"]
@@ -454,6 +492,7 @@ def cmd_check(args: argparse.Namespace) -> None:
             edge_pages.append(str(p_out.resolve()))
 
     flagged_clusters = [c for c in report_clusters if c["flags"]]
+    soft_flagged_count = sum(1 for c in report_clusters if not c["flags"] and c.get("soft_flags"))
     rep = {
         "status": "REVIEW" if (flagged_clusters or flattened_mixed_events) else "PASS",
         "video": str(Path(args.video).resolve()),
@@ -465,6 +504,8 @@ def cmd_check(args: argparse.Namespace) -> None:
         "rendered_align_clusters": len(mid_rows),
         "rendered_edge_clusters": len(edge_rows),
         "flagged_clusters_count": len(flagged_clusters),
+        "deduped_flagged_clusters": deduped_flagged_count,
+        "soft_jitter_clusters_count": soft_flagged_count,
         "flagged_clusters": flagged_clusters,
         "flattened_mixed_count": len(flattened_mixed_events),
         "flattened_mixed_events": flattened_mixed_events,
@@ -796,8 +837,10 @@ def main() -> None:
     p1.add_argument("--per-page", type=int, default=4, help="Clusters per alignment sheet (default 4 for crisp ~1:1 vision ratio)")
     p1.add_argument("--max-clusters", type=int, default=0, help="Limit clusters audited (0 = all, default 0)")
     p1.add_argument("--workers", type=int, default=4, help="Parallel ffmpeg workers across FX clusters (default 4)")
-    p1.add_argument("--render-mode", choices=["flagged", "all"], default="flagged", help="PNG render scope: flagged (default: ALL flagged clusters + --ok-samples OK sanity clusters) or all (legacy full PNGs)")
-    p1.add_argument("--ok-samples", type=int, default=6, help="Distributed OK sanity clusters to render in `flagged` mode (default 6)")
+    p1.add_argument("--render-mode", choices=["flagged", "all"], default="flagged", help="PNG render scope: flagged (default: representative flagged clusters + --ok-samples OK sanity clusters) or all (legacy full PNGs)")
+    p1.add_argument("--ok-samples", type=int, default=2, help="Distributed OK sanity clusters to render in `flagged` mode (default 2)")
+    p1.add_argument("--max-per-pattern", type=int, default=4, help="Max representative clusters rendered per repeated anomaly pattern in `flagged` mode (default 4; 0 = unlimited)")
+    p1.add_argument("--shift-thresh-ms", type=float, default=150.0, help="Min scene-cut shift ms to trigger hard START_SHIFT/END_SHIFT PNG render (default 150ms; 50-150ms logged as soft_flags)")
     p1.add_argument("--check-lyric-cuts", action="store_true", help="Also scan camera scene cuts for centered top-bar lyrics/notes")
     p1.add_argument("--no-edges", action="store_true", help="Skip START/MID/END progression strips for animated clusters")
     p1.add_argument("--verbose-json", action="store_true", help="Include full `clusters` array in stdout JSON (always saved in fx_check_report.json)")

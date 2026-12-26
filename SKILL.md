@@ -28,7 +28,7 @@ metadata:
 > 1. Source videos & subtitles are **read-only**. All scratch goes in external `--scratch`; write ONLY the final deliverable alongside the media file.
 > 2. ALWAYS pass `--json`. Exit codes: `0 = PASS`, `2 = BLOCKED/REVIEW` (follow `next_actions`), `3 = ENV_ERROR`.
 > 3. **Zero ad-hoc glue code**: use `sub_pipeline.py prepare` → review → `merge-batches` → `proof-sheet`/`clip` → `sub_pipeline.py finalize`.
-> 4. **Keep Main Context Lean**: defer all PNG reads (`font_specimen`, `nonbot_ad_confirm`, `fx_align`, `proof_p*`) into ONE batched turn (or a throwaway `flash` visual subagent) right before `finalize`.
+> 4. **Keep Main Context Lean**: defer all PNG reads (`font_specimen`, `nonbot_ad_confirm`, `fx_align`, `proof_p*`) into ONE batched turn (or a throwaway `flash` visual subagent) right before `finalize`. Set `ImageOptions.MediaResolution: "medium"` for layout/alignment/color checks (`fx_align_p*.png`, `fx_edges_p*.png`, `nonbot_ad_confirm_p*.png`, `val_first_mixed_protected.png`); reserve `"high"` strictly for small-glyph text checks (`proof_p*.png`, `font_specimen.png`, `val_edits_p*.png`). On Path C TV seasons, skip re-reading `font_specimen.png` whenever `font_specimen_matches_season_baseline: true`.
 
 ---
 
@@ -36,7 +36,7 @@ metadata:
 
 | Mode | Use When | Est. Token Cost | What Runs Automatically (0 LLM Tokens) |
 | --- | --- | --- | --- |
-| **`review` (Default)** | Third-party / fansub / unverified subtitles (SUP, ASS, SRT) | **−90% to −95%** vs legacy vision | Cached RapidOCR + RapidOCR sync auto-anchors + 0-token gap/length/glitch/glossary/ngram-split pre-scan + 0-token diacritic/HTML autofixes + trivial-line filter + 0-token ad OCR (`suggested_strip_regions.json`) + flagged-only FX check (`1-3 PNGs`) + **2–3 self-contained 500-line TSVs** (`Model: "flash"`) + 1–2 PNG `proof-sheet` (SUP) + tiered mono audio |
+| **`review` (Default)** | Third-party / fansub / unverified subtitles (SUP, ASS, SRT) | **−92% to −97%** vs legacy vision | Cached RapidOCR + RapidOCR sync auto-anchors + 0-token gap/length/glitch/glossary/ngram-split pre-scan + 0-token diacritic/HTML autofixes + 0-token OCR space/punct false-positive filter + trivial-line filter + 0-token ad OCR (`suggested_strip_regions.json`) + pattern-deduped flagged FX check (`1–2 PNGs`) + **1–2 self-contained 900-line TSVs** (`Model: "flash"`) + compact `proof-sheet` (SUP) + tiered mono audio |
 | **`spot`** | Trusted / already-calibrated subtitles | **−95% to −98%** | Full Stage 0 sync, style/recolor, ad-strip, FX protection, 0-token gap radar + **1 tiny 40-row TSV** (0 spot PNGs when RapidOCR installed; `--spot-vision` for 1–2 PNGs) in main context. Auto-blocks `SPOT_ESCALATE_TO_REVIEW` (`exit 2`) if `≥ 3` serious defects or `≥ 8%` defect rate |
 | **`style-only`** | Fully trusted translation & timing | **−98%+** | Skips translation review; runs full sync, recolor/retypeset, ad-strip, FX protection & 5-Gate validation |
 | **`full-vision` / `full`** | No RapidOCR or heavily stylized overlapping bitmaps | Baseline | Legacy 100% PNG sheets / 120-line JSON batches with mandatory `terms` reporting |
@@ -56,8 +56,8 @@ python -B "<S>/sub_pipeline.py" prepare --video "<VIDEO>" --sub "<IN_SUB>" --scr
 - If `exit 2` (`SYNC_REVIEW_REQUIRED` / `NO_REFERENCE_SYNC_NEEDED`): resolve via `sub_sync.py` (`audio-sync --gss` or verified `proposed_segments.json`), then rerun `prepare --sub <synced> --skip-sync`.
 - If `color_range == "HDR_PQ_LIKELY"`: STOP and report PQ nit warning before picking `--recolor-mode`.
 
-### Turn 2 — Lightweight Translation Review (2–3 Self-Contained TSVs)
-- **`review` mode**: spawn **1 `flash` subagent per TSV** (`audit.tsv_batches`; typically 2–3/film, 1/episode). Each subagent reads **ONLY its `.tsv` file** (all metadata, batch-filtered `GLOSSARY`, `SPLITS`, `SUP_OCR` noise rules, and output path live in `#` header comments!), outputs **sparse defects only** (`edits` using bare `row_idx`, `inserts`, `terms: []`), ignores obvious Path A RapidOCR artifacts (`一` for `-`, `·` for `……`, minor 1–2 char EN slips, blank `LOW_OCR` ZH verified by `proof-sheet`), keeps short dual-speaker lines on 1 ZH + 1 EN line (`- A  - B`, avoiding `\n` in both `zh` and `en`), and classifies audio tier:
+### Turn 2 — Lightweight Translation Review (1–2 Self-Contained 900-Line TSVs)
+- **`review` mode**: spawn **1 `flash` subagent per TSV** (`audit.tsv_batches`; typically 1/episode, 1–2/film). Each subagent reads **ONLY its `.tsv` file** (all metadata, batch-filtered `GLOSSARY`, `SPLITS`, `SUP_OCR` noise rules, and output path live in `#` header comments!), outputs **sparse defects only** (`edits` using bare `row_idx`, `inserts`, `terms: []`), ignores obvious Path A RapidOCR artifacts (missing Chinese spaces/trailing punctuation, `一` for `-`, `·` for `……`, minor 1–2 char EN slips, blank `LOW_OCR` ZH verified by `proof-sheet`), keeps short dual-speaker lines on 1 ZH + 1 EN line (`- A  - B`, avoiding `\n` in both `zh` and `en`), and classifies audio tier:
   - **Tier 1 (0 audio)**: `typo | term | hk_tw_term | diacritic | punctuation | polish | wording | grammar`
   - **Tier 2 (audio required)**: `mistranslation | missing | disputed | semantic_conflict` + all `inserts` + all `FORCED` rows
 - **`spot` mode**: inspect the single `B01_spot.tsv` directly in main context (0 subagents) and write `batches_out/B01_output.json`.
@@ -106,7 +106,7 @@ python -B "<S>/pgs_audit.py" season check --manifest "<SCRATCH>/season/season_ma
 | `sub_pipeline.py` | `prepare`, `finalize` (end-to-end macro orchestrator) |
 | `pgs_audit.py` | `env`, `probe` (`--full-streams`), `extract-sup`, `extract-ref` (single-pass `--extra-stream`, `seconv→pgsrip→rapidocr`), `sheets` (`--review-mode`, `--spot-vision`, `--all-nonbot-png`, `--no-skip-trivial`, `--no-autofix`), `proof-sheet`, `merge-batches`, `clip` (`--proof-json`, mono 16kHz/48k, `volumedetect` silence check, `--with-pngs`), `build-plan`, `onset`, `season {scan,rollup,check}` |
 | `sub_sync.py` | `diagnose` (RapidOCR auto-anchors on SUP + acoustic onset `ALIGNED_REF_PREROLL`), `sync` (affine / verified `--segments` `PiecewiseTimeline`), `audio-sync` (`alass→ffsubsync→VAD FFT`) |
-| `pgs_fx_check.py` | `check` (`--render-mode flagged\|all`, `--ok-samples 6`, `--workers 4`), `split-mixed`, `diff` (`--plan`) |
+| `pgs_fx_check.py` | `check` (`--render-mode flagged\|all`, `--ok-samples 2`, `--max-per-pattern 4`, `--shift-thresh-ms 150`, `--workers 4`), `split-mixed`, `diff` (`--plan`) |
 | `pgs_patch.py` | `check-plan --strict-audio`, `build --strict-audio --validate`, `validate` (5-Gate) |
 | `ass_unify.py` | `.ass/.ssa/.srt` unifier, `--strip-ads`, `--detect-split-bilingual`, `--preserve-overlap-an8`, `--export-batches`, `--plan --strict-audio --verify` |
 | `sub_to_sup.py` | `.ass/.srt` → Blu-ray `.sup` (`--backend auto\|builtin\|super\|seconv`, `--validate`) |
