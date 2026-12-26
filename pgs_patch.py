@@ -499,6 +499,18 @@ def run_check_plan(
             continue
         used_gids[best["gid"]] = idx
         resolved_edits.append({"edit_idx": idx, "gid": best["gid"], "sup_start": round(best["start_sec"], 3), "dt_ms": dt_ms})
+        zh_s = str(ed.get("zh") or "")
+        en_s = str(ed.get("en") or "")
+        if ("\n" in zh_s or "\\N" in zh_s) and ("\n" in en_s or "\\N" in en_s):
+            warnings.append({
+                "code": "FOUR_LINE_STACK_RISK",
+                "kind": "edit",
+                "index": idx,
+                "sup_event_id": ed.get("sup_event_id"),
+                "zh": zh_s[:60],
+                "en": en_s[:60],
+                "action": "Short dual-speaker lines should stay on 1 ZH + 1 EN line (e.g. '- A  - B') to avoid 4-line (~248px) vertical stacks exceeding bottom dialogue box.",
+            })
 
     # 4. Validate inserts (valid span + overlap warning against existing dialogue)
     ins_spans = []
@@ -519,6 +531,17 @@ def run_check_plan(
                 "insert_idx": idx,
                 "insert_tc": f"{fmt_tc(st)}..{fmt_tc(en)}",
                 "existing_start_tc": fmt_tc(overlaps[0]["start_sec"]),
+            })
+        zh_i = str(ins.get("zh") or "")
+        en_i = str(ins.get("en") or "")
+        if ("\n" in zh_i or "\\N" in zh_i) and ("\n" in en_i or "\\N" in en_i):
+            warnings.append({
+                "code": "FOUR_LINE_STACK_RISK",
+                "kind": "insert",
+                "index": idx,
+                "zh": zh_i[:60],
+                "en": en_i[:60],
+                "action": "Short dual-speaker inserts should stay on 1 ZH + 1 EN line (e.g. '- A  - B') to avoid 4-line vertical stacks.",
             })
         ins_spans.append((st, en, idx))
     ins_spans.sort()

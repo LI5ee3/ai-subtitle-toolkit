@@ -314,13 +314,16 @@ def _ocr_auto_anchors_for_sup(
     ref_path: Optional[Path],
     out_dir: Path,
     ref_encoding: Optional[str] = None,
-    max_samples: int = 72,
-    min_conf: float = 0.84,
+    max_samples: int = 120,
+    min_conf: float = 0.55,
 ) -> Tuple[Optional[Path], dict]:
     """0-token RapidOCR auto-anchor matcher for PGS (.sup) vs text reference (.srt/.ass/.ssa).
-    Samples up to `max_samples` distributed bottom dialogues (~3-4s locally), matches unique
-    normalized text monotonically against the reference subtitle, and writes `ocr_auto_anchors.csv`
-    compatible with `sync_core.anchors.load_csv()`. Falls back cleanly to None if coverage is insufficient.
+    Samples up to `max_samples` distributed bottom dialogues (~4-8s locally, cached into
+    shared ocr_cache.json), matches unique normalized text monotonically against the reference
+    subtitle, and writes `ocr_auto_anchors.csv` compatible with `sync_core.anchors.load_csv()`.
+    Note: Exact unique normalized text match + strict monotonic LIS already rejects OCR noise,
+    so `min_conf` checks `ocr_avg_conf` rather than `ocr_min_conf` (short CJK lines often score
+    0.65-0.80 even when the English subline is 100% character-exact).
     """
     info: dict = {"attempted": False, "used": False}
     if sup_path.suffix.lower() != ".sup" or ref_path is None or not ref_path.is_file():
@@ -375,11 +378,16 @@ def _ocr_auto_anchors_for_sup(
             info["reason"] = f"too_few_bottom_dialogues({len(merged)})"
             return None, info
 
-        if len(merged) <= max_samples:
+        dur_est = max(e.end or e.start for e in ref_doc.events)
+        req_min = max(6, min(40, int(float(dur_est) / 120 + 0.999)))
+        target_samples = max(max_samples, req_min * 3)
+        if len(merged) <= target_samples:
             sampled = merged
         else:
-            idxs = sorted(set(int(i) for i in np.linspace(0, len(merged) - 1, max_samples)))
-            sampled = [merged[i] for i in idxs]
+            edge_k = min(6, len(merged))
+            idx_set = set(range(edge_k)) | set(range(len(merged) - edge_k, len(merged)))
+            idx_set |= set(int(i) for i in np.linspace(0, len(merged) - 1, target_samples))
+            sampled = [merged[i] for i in sorted(idx_set)]
 
         cache_key = compute_sup_ocr_cache_key(sup_path, box_cfg)
         cache_p = out_dir.parent / "ocr_cache.json"
@@ -400,7 +408,10 @@ def _ocr_auto_anchors_for_sup(
         cand_raw: List[Tuple[int, dict, object, str, str, float]] = []
         for s_i, d in enumerate(sampled):
             om = ocr_map.get(d["dlg_id"])
-            if not om or float(om.get("ocr_min_conf", 0.0)) < min_conf:
+            if not om:
+                continue
+            avg_c = float(om.get("ocr_avg_conf", om.get("ocr_min_conf", 0.0)))
+            if avg_c < min_conf:
                 continue
             src_ev = src_by_set.get(d["set_id"]) or src_by_ticks.get(d["start_tick"])
             if src_ev is None:
@@ -417,7 +428,7 @@ def _ocr_auto_anchors_for_sup(
             if matched_pair is not None:
                 nk, txt_raw, (r_idx, rev) = matched_pair
                 s_key_counts[nk] += 1
-                cand_raw.append((s_i, d, src_ev, nk, txt_raw, float(om["ocr_min_conf"]), r_idx, rev))  # type: ignore[arg-type]
+                cand_raw.append((s_i, d, src_ev, nk, txt_raw, avg_c, r_idx, rev))  # type: ignore[arg-type]
 
         # Keep only keys unique in sampled SUP too, then take monotone LIS on reference index
         uniq_cands = [c for c in cand_raw if s_key_counts[c[3]] == 1]

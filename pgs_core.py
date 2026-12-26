@@ -1448,10 +1448,23 @@ def matches_strip_region(pts_sec: float, x: int, y: int, w: int, h: int, regions
     return False
 
 
+_BOT_PIX_HASH_CACHE: Dict[Tuple, bytes] = {}
+
+
 def bottom_pixel_hash(bot_objs: Sequence[Tuple[dict, dict]], pal: Dict[int, Tuple[int, int, int, int]]) -> bytes:
     """Hash decoded luminance/alpha pixels + coordinates of bottom dialogue objects.
     Prevents false merges when two consecutive lines have identical bounding boxes.
+    Memoized by raw ODS RLE digest + palette for fast dedup on high-FPS animated SUPs.
     """
+    raw_objs = tuple(
+        (c["x"], c["y"], od["w"], od["h"], hashlib.blake2b(od["rle"], digest_size=8).digest())
+        for c, od in bot_objs
+    )
+    pal_key = tuple(sorted((k, v[0] >> 2, v[3] >> 3) for k, v in pal.items()))
+    ck = (raw_objs, pal_key)
+    hit = _BOT_PIX_HASH_CACHE.get(ck)
+    if hit is not None:
+        return hit
     h = hashlib.blake2b(digest_size=16)
     y_lut = np.array([pal.get(i, (16, 128, 128, 0))[0] >> 2 for i in range(256)], dtype=np.uint8)
     a_lut = np.array([pal.get(i, (16, 128, 128, 0))[3] >> 3 for i in range(256)], dtype=np.uint8)
@@ -1460,7 +1473,11 @@ def bottom_pixel_hash(bot_objs: Sequence[Tuple[dict, dict]], pal: Dict[int, Tupl
         h.update(struct.pack(">HHHH", c["x"], c["y"], od["w"], od["h"]))
         h.update(y_lut[g].tobytes())
         h.update(a_lut[g].tobytes())
-    return h.digest()
+    dig = h.digest()
+    if len(_BOT_PIX_HASH_CACHE) >= 8192:
+        _BOT_PIX_HASH_CACHE.clear()
+    _BOT_PIX_HASH_CACHE[ck] = dig
+    return dig
 
 
 def nonbot_pixel_hash(nonbot_objs: Sequence[Tuple[dict, dict]], pal: Dict[int, Tuple[int, int, int, int]]) -> bytes:
@@ -3133,7 +3150,8 @@ def compute_sup_ocr_cache_key(sup_path: str | Path, box_cfg: Optional[dict] = No
 
 def ocr_pgs_bottom_dialogues(
     merged_dlgs: Sequence[dict],
-    low_conf_thr: float = 0.82,
+    low_conf_thr: float = 0.62,
+    low_avg_thr: float = 0.72,
     fallback_det_thr: float = 0.68,
     cache_path: Optional[str | Path] = None,
     cache_key: Optional[str] = None,
@@ -3162,7 +3180,14 @@ def ocr_pgs_bottom_dialogues(
         ph = str(d.get("pix_hash") or "")
         if ph and ph in cached_by_hash:
             rec = dict(cached_by_hash[ph])
-            rec["low_ocr_conf"] = (not rec.get("ocr_text")) or (float(rec.get("ocr_min_conf", 0.0)) < low_conf_thr)
+            c_min = float(rec.get("ocr_min_conf", 0.0))
+            c_avg = float(rec.get("ocr_avg_conf", c_min))
+            rec["low_ocr_conf"] = (
+                (not rec.get("ocr_text"))
+                or (not rec.get("ocr_zh"))
+                or (c_min < low_conf_thr)
+                or (c_avg < low_avg_thr)
+            )
             out[d["dlg_id"]] = rec
         else:
             todo_dlgs.append(d)
@@ -3240,7 +3265,7 @@ def ocr_pgs_bottom_dialogues(
             "ocr_text": comb_s,
             "ocr_min_conf": min_c,
             "ocr_avg_conf": avg_c,
-            "low_ocr_conf": (not comb_s) or (min_c < low_conf_thr),
+            "low_ocr_conf": (not comb_s) or (not zh_s) or (min_c < low_conf_thr) or (avg_c < low_avg_thr),
         }
         out[d["dlg_id"]] = rec
         ph = str(d.get("pix_hash") or "")
@@ -3632,8 +3657,11 @@ def _detect_term_translation_split(
 
     # Count document frequency (unique line occurrences) of CJK 2..6-grams
     ngram_lines: Dict[str, set] = {}
+    char_lines: Dict[str, set] = {}
     for li, z in enumerate(zh_lines):
         seen_in_line: set = set()
+        for ch in set(re.findall(r"[\u4e00-\u9fff]", z)):
+            char_lines.setdefault(ch, set()).add(li)
         for run in re.findall(r"[\u4e00-\u9fff]{2,}", z):
             max_k = min(6, len(run))
             for k in range(2, max_k + 1):
@@ -3646,7 +3674,12 @@ def _detect_term_translation_split(
 
     cands = [(g, lines_set) for g, lines_set in ngram_lines.items() if len(lines_set) >= 2]
     if not cands:
-        return None, [], (n_lines >= 5)
+        # Handle consistent 1-character Chinese names (e.g., Ben -> 本, Sue -> 苏)
+        if char_lines:
+            top_c, top_c_lines = max(char_lines.items(), key=lambda x: len(x[1]))
+            if len(top_c_lines) / n_lines >= 0.55:
+                return top_c, [], False
+        return None, [], False
 
     # Sort by doc frequency DESC, then length DESC; prune substrings dominated by longer n-gram
     cands.sort(key=lambda x: (-len(x[1]), -len(x[0]), x[0]))
@@ -3662,8 +3695,15 @@ def _detect_term_translation_split(
 
     dom_g, dom_lines = pruned[0]
     dom_cov = len(dom_lines) / n_lines
-    if dom_cov < 0.30 and n_lines >= 5:
-        return dom_g, [], True
+    # If dominant 2+ char stem is weaker than a consistent 1-char name (e.g. Ben->本 at 100% vs co-occurring 强尼 at 50%), prefer the 1-char name
+    if char_lines:
+        top_c, top_c_lines = max(char_lines.items(), key=lambda x: len(x[1]))
+        top_c_cov = len(top_c_lines) / n_lines
+        if top_c not in _CJK_NGRAM_STOPWORDS and (
+            (dom_cov < 0.40 and top_c_cov >= 0.60)
+            or (top_c_cov >= 0.75 and len(top_c_lines) > len(dom_lines) and top_c not in dom_g)
+        ):
+            return top_c, [], False
 
     # Look for a genuine competing translation on lines where dominant translation is ABSENT
     competing: List[dict] = []
@@ -3672,9 +3712,9 @@ def _detect_term_translation_split(
             continue
         disjoint = lset - dom_lines
         if len(disjoint) >= 2:
-            # Prefer variants sharing >= 1 CJK char (e.g. 斯塔克 vs 史塔克, 奥斯本 vs 奥兹本) OR high disjoint share
-            shares_char = bool(set(g) & set(dom_g))
-            if shares_char or (len(disjoint) >= 3 and (len(disjoint) / n_lines) >= 0.25):
+            # Match phonetic variants (e.g. 斯塔克 vs 史塔克, 奥斯本 vs 奥兹本) with similar length (avoids 4-char idioms like 移天动地 vs 地球)
+            shares_char = bool(set(g) & set(dom_g)) and abs(len(g) - len(dom_g)) <= 1
+            if shares_char or (len(disjoint) >= 3 and (len(disjoint) / n_lines) >= 0.25 and abs(len(g) - len(dom_g)) <= 2):
                 competing.append({"variant": g, "disjoint_hits": len(disjoint)})
                 if len(competing) >= 3:
                     break
@@ -4070,8 +4110,9 @@ def write_compact_tsv_batches(
             tsv_lines.append("# GLOSSARY=" + json.dumps(batch_glossary, ensure_ascii=False, separators=(",", ":")))
         if batch_splits:
             tsv_lines.append("# SPLITS=" + json.dumps(batch_splits[:10], ensure_ascii=False, separators=(",", ":")))
-        if review_rules:
-            tsv_lines.append("# RULES=" + " | ".join(review_rules))
+        eff_rules = list(review_rules or [])
+        eff_rules.append("Keep short dual-speaker edits on 1 ZH + 1 EN line ('- A  - B'); avoid \\n in both zh and en (causes 4-line stack).")
+        tsv_lines.append("# RULES=" + " | ".join(eff_rules))
         tsv_lines.append(
             "# OUT_JSON: {batch_id,pages:[PAGE],status:'done',edits:[{row_idx,zh,en?,verify_kind:'typo|term|diacritic|polish|mistranslation|disputed',note}],inserts:[{start_sec,end_sec,zh,en,verify_kind:'missing',note}],terms:[]}"
         )

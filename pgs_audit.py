@@ -512,6 +512,13 @@ def cmd_extract_ref(args: argparse.Namespace) -> None:
         codec = st.get("codec_name", "")
         track_lang = st.get("tags", {}).get("language", "").lower()
 
+    extra_stream = getattr(args, "extra_stream", None)
+    extra_out = Path(args.extra_out) if getattr(args, "extra_out", None) else None
+    extra_st_info = None
+    if not is_standalone_sup and extra_stream is not None and extra_out is not None:
+        extra_st_info = next((s for s in info.get("streams", []) if s.get("index") == extra_stream), None)
+
+    extra_result = None
     ocr_used = None
     if codec == "hdmv_pgs_subtitle":
         sup_path = src if is_standalone_sup else (Path(args.sup_out) if args.sup_out else out_p.with_suffix(".tmp_ref.sup"))
@@ -578,9 +585,42 @@ def cmd_extract_ref(args: argparse.Namespace) -> None:
         used = "ffmpeg"
         ffmpeg_bin = find_ffmpeg(need_libass=False)
         cmd = [ffmpeg_bin, "-v", "error", "-y", "-i", str(src), "-map", f"0:{args.stream}", str(out_p)]
+        # Single-pass dual-track extraction when --extra-stream is also a text subtitle track (avoids re-reading 50GB MKVs!)
+        dual_text = (
+            extra_st_info is not None
+            and extra_out is not None
+            and extra_st_info.get("codec_name", "") != "hdmv_pgs_subtitle"
+        )
+        if dual_text:
+            extra_out.parent.mkdir(parents=True, exist_ok=True)
+            cmd += ["-map", f"0:{extra_stream}", str(extra_out)]
         r_ff = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
         if r_ff.returncode != 0:
             raise RuntimeError(f"ffmpeg extract-ref failed (rc={r_ff.returncode}): {r_ff.stderr.strip()}")
+        if dual_text and extra_out is not None and extra_out.is_file():
+            ecues = parse_ref_sub(extra_out)
+            elang = extra_st_info.get("tags", {}).get("language", "").lower() or "und"
+            ecodec = extra_st_info.get("codec_name", "")
+            emeta = {
+                "ref_origin": "text",
+                "codec": ecodec,
+                "lang": elang,
+                "backend": "ffmpeg_single_pass",
+                "ocr_backend": None,
+                "stream": extra_stream,
+                "cues": len(ecues),
+            }
+            emeta_p = extra_out.with_name(extra_out.name + ".meta.json")
+            emeta_p.write_text(json.dumps(emeta, ensure_ascii=False, indent=2), encoding="utf-8")
+            extra_result = {
+                "ref_origin": "text",
+                "lang": elang,
+                "codec": ecodec,
+                "backend": "ffmpeg_single_pass",
+                "out_ref": str(extra_out.resolve()),
+                "meta_json": str(emeta_p.resolve()),
+                "cues": len(ecues),
+            }
 
     cues = parse_ref_sub(out_p)
     ref_origin = "pgs_ocr" if codec == "hdmv_pgs_subtitle" else "text"
@@ -596,7 +636,7 @@ def cmd_extract_ref(args: argparse.Namespace) -> None:
     meta_p = out_p.with_name(out_p.name + ".meta.json")
     meta_p.write_text(json.dumps(meta_doc, ensure_ascii=False, indent=2), encoding="utf-8")
     if args.json:
-        emit_agent_json({
+        j_out = {
             "status": "PASS",
             "ref_origin": ref_origin,
             "lang": track_lang or "und",
@@ -606,7 +646,10 @@ def cmd_extract_ref(args: argparse.Namespace) -> None:
             "out_ref": str(out_p.resolve()),
             "meta_json": str(meta_p.resolve()),
             "cues": len(cues),
-        })
+        }
+        if extra_result is not None:
+            j_out["extra"] = extra_result
+        emit_agent_json(j_out)
     else:
         print(f"Extracted {len(cues)} cues ({ref_origin}) -> {out_p}" + (f" (ocr={ocr_used})" if ocr_used else ""))
 
@@ -2476,6 +2519,7 @@ def cmd_clip(args: argparse.Namespace) -> None:
     if args.times:
         for idx, tok in enumerate([x.strip() for x in args.times.split(",") if x.strip()], 1):
             jobs.append((idx, parse_tc_or_sec(tok), None, f"c{idx:02d}_", {}))
+    skipped_by_proof = 0
     if args.from_json:
         src_doc = json.loads(Path(args.from_json).read_text(encoding="utf-8-sig"))
         raw_items = []
@@ -2489,6 +2533,38 @@ def cmd_clip(args: argparse.Namespace) -> None:
                     raw_items.append({**ed, "kind": "edit", "index": idx_e})
             for idx_i, ins in enumerate(src_doc.get("inserts", [])):
                 raw_items.append({**ins, "kind": "insert", "index": idx_i})
+
+        if getattr(args, "proof_json", None):
+            pdoc = json.loads(Path(args.proof_json).read_text(encoding="utf-8-sig"))
+            p_by_ki: Dict[Tuple[str, int], dict] = {}
+            p_by_ev: Dict[int, dict] = {}
+            for pv in pdoc.get("verified", []):
+                pk = str(pv.get("kind", "")).lower()
+                if pv.get("index") is not None:
+                    p_by_ki[(pk, int(pv["index"]))] = pv
+                if pk == "edit" and pv.get("sup_event_id") is not None:
+                    p_by_ev[int(pv["sup_event_id"])] = pv
+            kept_items = []
+            for it in raw_items:
+                ik = str(it.get("kind", "edit")).lower()
+                pv = None
+                if it.get("index") is not None:
+                    pv = p_by_ki.get((ik, int(it["index"])))
+                if pv is None and ik == "edit" and it.get("sup_event_id") is not None:
+                    pv = p_by_ev.get(int(it["sup_event_id"]))
+                if pv is not None:
+                    act = str(pv.get("action", "")).lower()
+                    if act in ("drop_edit", "drop_insert"):
+                        skipped_by_proof += 1
+                        continue
+                    if act == "revise_edit":
+                        it = dict(it)
+                        if str(pv.get("zh") or "").strip():
+                            it["zh"] = pv["zh"]
+                        if pv.get("en") is not None:
+                            it["en"] = pv["en"]
+                kept_items.append(it)
+            raw_items = kept_items
 
         for idx, it in enumerate(raw_items, 1):
             t_start = None
@@ -2519,6 +2595,19 @@ def cmd_clip(args: argparse.Namespace) -> None:
             jobs.append((idx, t_start, t_end, f"d{idx:02d}_", it))
 
     if not jobs:
+        if args.from_json and skipped_by_proof > 0:
+            res_empty = {
+                "status": "PASS",
+                "clips_extracted": 0,
+                "skipped_by_proof": skipped_by_proof,
+                "audio_track": audio_track_info,
+                "audio_batches": [],
+            }
+            if args.json:
+                emit_agent_json(res_empty)
+            else:
+                print(f"All {skipped_by_proof} disputed item(s) dropped by proof-json; 0 audio clips needed.")
+            return
         raise SystemExit("Provide --time, --times, or --from-json with at least one valid timestamp.")
 
     workers = max(1, min(int(getattr(args, "workers", 4)), len(jobs)))
@@ -3562,6 +3651,8 @@ def main() -> None:
     p2.add_argument("video", help="Source video file OR standalone .sup file")
     p2.add_argument("--stream", type=int, help="ffprobe stream index (required for video containers; omit for standalone .sup)")
     p2.add_argument("--out", required=True, help="Output .srt/.ass path")
+    p2.add_argument("--extra-stream", type=int, help="Optional 2nd text subtitle stream (e.g. Forced) extracted in the SAME single container pass")
+    p2.add_argument("--extra-out", help="Output .srt/.ass path for --extra-stream")
     p2.add_argument("--sup-out", help="Optional path to save intermediate extracted .sup for PGS tracks")
     p2.add_argument("--keep-sup", action="store_true", help="Keep temporary .sup file after OCR")
     p2.add_argument("--backend", choices=["auto", "libpgs", "mkvextract", "ffmpeg"], default="auto", help="PGS extraction backend")
@@ -3637,6 +3728,7 @@ def main() -> None:
     p4.add_argument("--time", help="Single timestamp (seconds or HH:MM:SS.mmm)")
     p4.add_argument("--times", help="Comma-separated timestamps for batch extraction")
     p4.add_argument("--from-json", help="Batch-extract clips from disputed_clips.json, merged_findings.json, or plan.json")
+    p4.add_argument("--proof-json", help="Optional proof_decisions.json to skip OCR false positives (drop_edit/drop_insert) before extracting clips")
     p4.add_argument("--out-dir", required=True, help="Output directory")
     p4.add_argument("--pad", type=float, default=2.0, help="Fallback half-window seconds when event end is unknown (default 2.0)")
     p4.add_argument("--lead", type=float, default=0.8, help="Lead-in seconds before event start (default 0.8)")

@@ -57,7 +57,7 @@ python -B "<S>/sub_pipeline.py" prepare --video "<VIDEO>" --sub "<IN_SUB>" --scr
 - If `color_range == "HDR_PQ_LIKELY"`: STOP and report PQ nit warning before picking `--recolor-mode`.
 
 ### Turn 2 — Lightweight Translation Review (2–3 Self-Contained TSVs)
-- **`review` mode**: spawn **1 `flash` subagent per TSV** (`audit.tsv_batches`; typically 2–3/film, 1/episode). Each subagent reads **ONLY its `.tsv` file** (all metadata, batch-filtered `GLOSSARY`, `SPLITS`, and output path live in `#` header comments!), outputs **sparse defects only** (`edits` using bare `row_idx`, `inserts`, `terms: []`), and classifies audio tier:
+- **`review` mode**: spawn **1 `flash` subagent per TSV** (`audit.tsv_batches`; typically 2–3/film, 1/episode). Each subagent reads **ONLY its `.tsv` file** (all metadata, batch-filtered `GLOSSARY`, `SPLITS`, and output path live in `#` header comments!), outputs **sparse defects only** (`edits` using bare `row_idx`, `inserts`, `terms: []`), keeps short dual-speaker lines on 1 ZH + 1 EN line (`- A  - B`, avoiding `\n` in both `zh` and `en`), and classifies audio tier:
   - **Tier 1 (0 audio)**: `typo | term | hk_tw_term | diacritic | punctuation | polish | wording | grammar`
   - **Tier 2 (audio required)**: `mistranslation | missing | disputed | semantic_conflict` + all `inserts` + all `FORCED` rows
 - **`spot` mode**: inspect the single `B01_spot.tsv` directly in main context (0 subagents) and write `batches_out/B01_output.json`.
@@ -68,16 +68,16 @@ python -B "<S>/pgs_audit.py" merge-batches --manifest "<REVIEW_BATCHES>" --out "
 ```
 *(Auto-resolves `row_idx`, auto-merges 0-token `autofix_edits.json`, enforces 100% coverage & 0-token full-film glossary check, and enforces `SPOT_ESCALATE_TO_REVIEW`.)*
 
-- **Path A SUP (`review` mode) — Mandatory 1–2 PNG Bitmap Proof** (eliminates OCR false positives):
+- **Path A SUP (`review` mode) — Mandatory Bitmap Proof FIRST** (eliminates OCR false positives before clipping audio):
   ```bash
   python -B "<S>/pgs_audit.py" proof-sheet "<ACTIVE_SUB>" --merged "<SCRATCH>/merged_findings.json" --audit-dir "<SCRATCH>/audit" --out-dir "<SCRATCH>/proof" --json
   ```
   In ONE batched visual turn (or throwaway `flash` visual subagent), inspect `proof_p*.png` + `font_specimen.png` + any `nonbot_ad_confirm_p*.png` / `fx_align_p*.png`, and save `<SCRATCH>/proof/proof_decisions.json` (`drop_edit` for OCR false positives, `add_edit` for any real defect spotted on `LOW_OCR` rows).
-- **Tiered Audio (ONLY if `disputed_clips.json` is non-empty, typically 0–8 mono 16kHz clips)**:
+- **Tiered Audio (ONLY if `disputed_clips.json` has surviving items after `--proof-json`, typically 0–8 mono 16kHz clips)**:
   ```bash
-  python -B "<S>/pgs_audit.py" clip "<VIDEO>" --sup "<ACTIVE_SUB>" --ref "<SCRATCH>/ref.srt" --from-json "<SCRATCH>/disputed_clips.json" --out-dir "<SCRATCH>/clips" --json
+  python -B "<S>/pgs_audit.py" clip "<VIDEO>" --sup "<ACTIVE_SUB>" --ref "<SCRATCH>/ref.srt" --from-json "<SCRATCH>/disputed_clips.json" --proof-json "<SCRATCH>/proof/proof_decisions.json" --out-dir "<SCRATCH>/clips" --json
   ```
-  Listen directly to `.mp3` clips (never guess from `ref.srt`; if host cannot stream audio, hand `audio_review_checklist.md` to user) and save verified results to `<SCRATCH>/clips/audio_batches_out/`.
+  *(Omit `--proof-json` on Path B text subtitles.)* Listen directly to `.mp3` clips (never guess from `ref.srt`; if host cannot stream audio, hand `audio_review_checklist.md` to user) and save verified results with `"audio_status": "agent_listened"` + `"heard_verbatim"` to `<SCRATCH>/clips/audio_batches_out/`.
 
 ### Turn 4 — Macro Finalize (Plan + Preflight + Build/Unify + 5-Gate + FX Diff + SHA-256 in 1 Call)
 ```bash
@@ -104,7 +104,7 @@ python -B "<S>/pgs_audit.py" season check --manifest "<SCRATCH>/season/season_ma
 | Module | Key Subcommands / Flags |
 | --- | --- |
 | `sub_pipeline.py` | `prepare`, `finalize` (end-to-end macro orchestrator) |
-| `pgs_audit.py` | `env`, `probe` (`--full-streams`), `extract-sup`, `extract-ref` (`seconv→pgsrip→rapidocr`), `sheets` (`--review-mode`, `--spot-vision`, `--all-nonbot-png`, `--no-skip-trivial`, `--no-autofix`), `proof-sheet`, `merge-batches`, `clip` (mono 16kHz/48k, `volumedetect` silence check, `--with-pngs`), `build-plan`, `onset`, `season {scan,rollup,check}` |
+| `pgs_audit.py` | `env`, `probe` (`--full-streams`), `extract-sup`, `extract-ref` (single-pass `--extra-stream`, `seconv→pgsrip→rapidocr`), `sheets` (`--review-mode`, `--spot-vision`, `--all-nonbot-png`, `--no-skip-trivial`, `--no-autofix`), `proof-sheet`, `merge-batches`, `clip` (`--proof-json`, mono 16kHz/48k, `volumedetect` silence check, `--with-pngs`), `build-plan`, `onset`, `season {scan,rollup,check}` |
 | `sub_sync.py` | `diagnose` (RapidOCR auto-anchors on SUP + acoustic onset `ALIGNED_REF_PREROLL`), `sync` (affine / verified `--segments` `PiecewiseTimeline`), `audio-sync` (`alass→ffsubsync→VAD FFT`) |
 | `pgs_fx_check.py` | `check` (`--render-mode flagged\|all`, `--ok-samples 6`, `--workers 4`), `split-mixed`, `diff` (`--plan`) |
 | `pgs_patch.py` | `check-plan --strict-audio`, `build --strict-audio --validate`, `validate` (5-Gate) |

@@ -156,18 +156,30 @@ def cmd_prepare(args: argparse.Namespace) -> None:
                 fail_agent(args.json, "EXTRACT_SUP_FAILED", f"extract-sup failed: {es_err[:400]}", details=es_res, exit_code=EXIT_BLOCKED)
             extracted_notes.append(f"sup:stream#{args.sup_stream}({es_res.get('backend')})")
 
-        if ref_p is None and not args.no_auto_ref and recs.get("recommended_ref_stream") is not None:
+        want_ref = (ref_p is None and not args.no_auto_ref and recs.get("recommended_ref_stream") is not None)
+        want_forced = (forced_p is None and not args.no_auto_ref and bool(recs.get("forced_streams")))
+        if want_ref:
             r_raw = recs["recommended_ref_stream"]
             ref_idx = int(r_raw["index"] if isinstance(r_raw, dict) else r_raw)
             cand_ref = scratch / "ref.srt"
-            rc_er, er_res, _ = _run_tool("pgs_audit.py", [
-                "extract-ref", str(video_p), "--stream", str(ref_idx), "--out", str(cand_ref), "--json",
-            ])
+            er_cmd = ["extract-ref", str(video_p), "--stream", str(ref_idx), "--out", str(cand_ref), "--json"]
+            cand_forced = scratch / "forced.srt"
+            f_idx = None
+            if want_forced:
+                f_pick = recs["forced_streams"][0]
+                f_idx = f_pick["index"] if isinstance(f_pick, dict) else int(f_pick)
+                er_cmd += ["--extra-stream", str(f_idx), "--extra-out", str(cand_forced)]
+            rc_er, er_res, _ = _run_tool("pgs_audit.py", er_cmd)
             if rc_er == 0 and cand_ref.is_file():
                 ref_p = cand_ref
                 extracted_notes.append(f"ref:stream#{ref_idx}({er_res.get('ref_origin')})")
+            extra_f = er_res.get("extra") if isinstance(er_res, dict) else None
+            if want_forced and extra_f and cand_forced.is_file() and int(extra_f.get("cues", 0)) > 0:
+                forced_p = cand_forced
+                extracted_notes.append(f"forced:stream#{f_idx}({extra_f.get('cues')}cues,single_pass)")
+                want_forced = False
 
-        if forced_p is None and not args.no_auto_ref and recs.get("forced_streams"):
+        if want_forced:
             fs_list = recs["forced_streams"]
             f_pick = fs_list[0]
             f_idx = f_pick["index"] if isinstance(f_pick, dict) else int(f_pick)
@@ -375,7 +387,7 @@ def cmd_prepare(args: argparse.Namespace) -> None:
                 f"Dispatch 1 `flash` subagent per TSV batch ({len(art.get('tsv_batches') or [])} batch(es)): {art.get('tsv_batches')}",
                 f"Run `python pgs_audit.py merge-batches --manifest \"{art.get('review_batches')}\" --out \"{scratch / 'merged_findings.json'}\" --disputed-out \"{scratch / 'disputed_clips.json'}\" --json`",
                 f"Run `python pgs_audit.py proof-sheet \"{active_sub}\" --merged \"{scratch / 'merged_findings.json'}\" --audit-dir \"{audit_dir}\" --out-dir \"{scratch / 'proof'}\" --json` and inspect 1-2 proof PNGs + `font_specimen.png`",
-                f"If `disputed_clips.json` is non-empty, verify clips via `pgs_audit.py clip --from-json`; then run `python sub_pipeline.py finalize --state \"{state_path}\" --out <FINAL.sup> --json`",
+                f"If `disputed_clips.json` is non-empty, verify clips via `pgs_audit.py clip --from-json \"{scratch / 'disputed_clips.json'}\" --proof-json \"{scratch / 'proof' / 'proof_decisions.json'}\"`; then run `python sub_pipeline.py finalize --state \"{state_path}\" --out <FINAL.sup> --json`",
             ]
         elif args.review_mode == "spot":
             spot_targets = art.get("tsv_batches") or art.get("spot_pages")
@@ -648,6 +660,7 @@ def cmd_finalize(args: argparse.Namespace) -> None:
             "plan": str(plan_p),
             "build_plan": build_plan_res,
             "check_plan_status": cp_res.get("status"),
+            "check_plan_warnings": cp_res.get("warnings") or [],
             "gates": {
                 "gate1_errors": len((val_sec.get("gate1_structure") or {}).get("errors") or []),
                 "gate2_mkvmerge": (val_sec.get("gate2_mkvmerge") or {}).get("status"),
