@@ -15,6 +15,8 @@ Subcommands (all support --json; exit 0=PASS, 2=REVIEW/BLOCKED, 3=ENV_ERROR):
 from __future__ import annotations
 
 import argparse
+import bisect
+import csv
 import json
 import os
 import shutil
@@ -22,25 +24,34 @@ import subprocess
 import sys
 sys.dont_write_bytecode = True
 import tempfile
+from collections import defaultdict
 from fractions import Fraction
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from pgs_core import (
+    DEFAULT_DIALOGUE_BOX,
     EXIT_BLOCKED,
     EXIT_ENV_ERROR,
     EXIT_OK,
+    FastPgs,
+    bottom_pixel_hash,
+    calibrate_dialogue_box,
+    compute_sup_ocr_cache_key,
     emit_agent_json,
     ensure_utf8_console,
     fail_agent,
     find_ffmpeg,
     find_ffprobe,
+    find_rapidocr,
     fmt_tc,
+    ocr_pgs_bottom_dialogues,
+    partition_event_objs,
     recommend_media_tracks,
 )
 
 import numpy as np
-from sync_core.anchors import Anchor, exact_text_matches, load_csv
+from sync_core.anchors import Anchor, coverage as anchor_coverage, exact_text_matches, load_csv, normalize as norm_anchor_text, visible as visible_anchor_text
 from sync_core.fitting import fit, metrics, propose_piecewise_segments
 from sync_core.formats import read as read_sub_doc
 from sync_core.media import discover_reference, inspect_video
@@ -298,17 +309,216 @@ def _quick_onset_crosscheck(video: Path, anchors: List[Anchor], max_samples: int
     }
 
 
+def _ocr_auto_anchors_for_sup(
+    sup_path: Path,
+    ref_path: Optional[Path],
+    out_dir: Path,
+    ref_encoding: Optional[str] = None,
+    max_samples: int = 72,
+    min_conf: float = 0.84,
+) -> Tuple[Optional[Path], dict]:
+    """0-token RapidOCR auto-anchor matcher for PGS (.sup) vs text reference (.srt/.ass/.ssa).
+    Samples up to `max_samples` distributed bottom dialogues (~3-4s locally), matches unique
+    normalized text monotonically against the reference subtitle, and writes `ocr_auto_anchors.csv`
+    compatible with `sync_core.anchors.load_csv()`. Falls back cleanly to None if coverage is insufficient.
+    """
+    info: dict = {"attempted": False, "used": False}
+    if sup_path.suffix.lower() != ".sup" or ref_path is None or not ref_path.is_file():
+        return None, info
+    if ref_path.suffix.lower() == ".sup":
+        info["reason"] = "reference_is_sup"
+        return None, info
+    if not find_rapidocr():
+        info["reason"] = "rapidocr_not_installed"
+        return None, info
+
+    info["attempted"] = True
+    try:
+        src_doc = read_sub_doc(sup_path)
+        ref_doc = read_sub_doc(ref_path, ref_encoding)
+        if not src_doc.events or not ref_doc.events:
+            info["reason"] = "empty_events"
+            return None, info
+
+        src_by_set = {ev.meta.get("set_id"): ev for ev in src_doc.events if ev.meta.get("set_id") is not None}
+        src_by_ticks = {int(round(float(ev.start) * 90000.0)): ev for ev in src_doc.events}
+
+        pgs = FastPgs(sup_path)
+        ch = pgs.canvas[1]
+        cal = calibrate_dialogue_box(pgs)
+        box_cfg = {k: cal[k] for k in DEFAULT_DIALOGUE_BOX.keys() if k in cal}
+
+        merged: List[dict] = []
+        for ev in pgs.events:
+            st = ev["start"] / 90000.0
+            en = (ev["end"] if ev["end"] is not None else ev["start"]) / 90000.0
+            bot_objs, _ = partition_event_objs(ev, box_cfg, canvas_h=ch)
+            if not bot_objs:
+                continue
+            ph = bottom_pixel_hash(bot_objs, ev["pal"])
+            if merged and merged[-1]["pix_hash"] == ph and (st - merged[-1]["end"]) <= 0.15:
+                merged[-1]["end"] = max(merged[-1]["end"], en)
+            else:
+                merged.append({
+                    "dlg_id": len(merged) + 1,
+                    "first_ev_id": ev["id"],
+                    "set_id": ev.get("set_id"),
+                    "start_tick": ev["start"],
+                    "start": st,
+                    "end": en,
+                    "pix_hash": ph,
+                    "bot_objs": bot_objs,
+                    "pal": ev["pal"],
+                })
+
+        if len(merged) < 6:
+            info["reason"] = f"too_few_bottom_dialogues({len(merged)})"
+            return None, info
+
+        if len(merged) <= max_samples:
+            sampled = merged
+        else:
+            idxs = sorted(set(int(i) for i in np.linspace(0, len(merged) - 1, max_samples)))
+            sampled = [merged[i] for i in idxs]
+
+        cache_key = compute_sup_ocr_cache_key(sup_path, box_cfg)
+        cache_p = out_dir.parent / "ocr_cache.json"
+        ocr_map = ocr_pgs_bottom_dialogues(sampled, cache_path=cache_p, cache_key=cache_key)
+
+        # Build unique normalized lookup over reference text events
+        min_key_len = 8 if len(ref_doc.events) >= 30 else 6
+        ref_norm_map: Dict[str, List[Tuple[int, object]]] = defaultdict(list)
+        for r_idx, rev in enumerate(ref_doc.events):
+            if rev.kind.lower() in ("comment", "image"):
+                continue
+            k_full = norm_anchor_text(visible_anchor_text(rev))
+            if len(k_full) >= min_key_len:
+                ref_norm_map[k_full].append((r_idx, rev))
+
+        # Match sampled SUP OCR text (preferring secondary EN line, then ZH, then combined)
+        s_key_counts: Dict[str, int] = defaultdict(int)
+        cand_raw: List[Tuple[int, dict, object, str, str, float]] = []
+        for s_i, d in enumerate(sampled):
+            om = ocr_map.get(d["dlg_id"])
+            if not om or float(om.get("ocr_min_conf", 0.0)) < min_conf:
+                continue
+            src_ev = src_by_set.get(d["set_id"]) or src_by_ticks.get(d["start_tick"])
+            if src_ev is None:
+                continue
+            matched_pair = None
+            for txt_cand in (om.get("ocr_en", ""), om.get("ocr_zh", ""), om.get("ocr_text", "")):
+                nk = norm_anchor_text(txt_cand)
+                if len(nk) < min_key_len:
+                    continue
+                hits = ref_norm_map.get(nk)
+                if hits and len(hits) == 1:
+                    matched_pair = (nk, txt_cand, hits[0])
+                    break
+            if matched_pair is not None:
+                nk, txt_raw, (r_idx, rev) = matched_pair
+                s_key_counts[nk] += 1
+                cand_raw.append((s_i, d, src_ev, nk, txt_raw, float(om["ocr_min_conf"]), r_idx, rev))  # type: ignore[arg-type]
+
+        # Keep only keys unique in sampled SUP too, then take monotone LIS on reference index
+        uniq_cands = [c for c in cand_raw if s_key_counts[c[3]] == 1]
+        tails: List[int] = []
+        tail_idx: List[int] = []
+        prev: List[int] = []
+        for i, c in enumerate(uniq_cands):
+            r_idx = c[6]  # type: ignore[index]
+            k = bisect.bisect_left(tails, r_idx)
+            prev.append(tail_idx[k - 1] if k else -1)
+            if k == len(tails):
+                tails.append(r_idx)
+                tail_idx.append(i)
+            else:
+                tails[k] = r_idx
+                tail_idx[k] = i
+        chain = []
+        cur = tail_idx[-1] if tail_idx else -1
+        while cur != -1:
+            chain.append(uniq_cands[cur])
+            cur = prev[cur]
+        chain.reverse()
+
+        anchors_obj: List[Anchor] = []
+        for idx_a, c in enumerate(chain, 1):
+            _, _, src_ev, _, txt_raw, conf, _, rev = c  # type: ignore[misc]
+            anchors_obj.append(Anchor(
+                str(idx_a), src_ev.start, rev.start, src_ev.id, rev.id,
+                f"RapidOCR exact normalized match (conf={conf:.2f}): {txt_raw[:140]}",
+            ))
+
+        dur_est = max(e.end or e.start for e in ref_doc.events)
+        last_ref = max(e.start for e in ref_doc.events)
+        cov = anchor_coverage(anchors_obj, dur_est, last_ref)
+        info.update({
+            "sampled_dialogues": len(sampled),
+            "exact_matches": len(anchors_obj),
+            "coverage_sufficient": bool(cov.get("sufficient")),
+            "coverage_reason": cov.get("reason", ""),
+        })
+        if not cov.get("sufficient"):
+            return None, info
+
+        src_sha = sha_file(sup_path)
+        ref_sha = sha_file(ref_path)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        csv_p = out_dir / "ocr_auto_anchors.csv"
+        cols = [
+            "id", "type", "source_event_id", "reference_event_id",
+            "source_seconds", "target_seconds", "confidence", "verified",
+            "evidence", "source_sha256", "reference_sha256",
+        ]
+        with csv_p.open("w", encoding="utf-8", newline="") as fh:
+            w = csv.DictWriter(fh, fieldnames=cols)
+            w.writeheader()
+            for a in anchors_obj:
+                w.writerow({
+                    "id": a.id,
+                    "type": "dialogue",
+                    "source_event_id": a.source_id,
+                    "reference_event_id": a.reference_id,
+                    "source_seconds": str(a.source),
+                    "target_seconds": str(a.target),
+                    "confidence": "high",
+                    "verified": "true",
+                    "evidence": a.evidence,
+                    "source_sha256": src_sha,
+                    "reference_sha256": ref_sha,
+                })
+        info["used"] = True
+        info["anchors_csv"] = str(csv_p.resolve())
+        return csv_p, info
+    except Exception as exc:
+        info["error"] = str(exc)[:300]
+        return None, info
+
+
 # ------------------ Subcommand: diagnose ------------------
 def cmd_diagnose(args: argparse.Namespace) -> None:
     out_dir = Path(args.out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
+
+    eff_anchors = args.anchors
+    ocr_anchor_info: dict = {"attempted": False, "used": False}
+    if not eff_anchors and not getattr(args, "no_ocr_anchors", False) and args.reference:
+        auto_csv, ocr_anchor_info = _ocr_auto_anchors_for_sup(
+            Path(args.subtitle).resolve(),
+            Path(args.reference).resolve(),
+            out_dir,
+            ref_encoding=args.reference_encoding,
+        )
+        if auto_csv is not None:
+            eff_anchors = str(auto_csv)
+
     ns = _make_pipeline_ns(
         mode="analyze",
         subtitle=args.subtitle,
         out_dir=str(out_dir),
         video=args.video,
         reference=args.reference,
-        anchors=args.anchors,
+        anchors=eff_anchors,
         track_id=args.track_id,
         encoding=args.encoding,
         reference_encoding=args.reference_encoding,
@@ -380,6 +590,7 @@ def cmd_diagnose(args: argparse.Namespace) -> None:
         "timeline": res.get("timeline"),
         "selected_model": fit_info.get("selected_model"),
         "selected_metrics": fit_info.get("selected_metrics"),
+        "ocr_auto_anchors": ocr_anchor_info,
         "acoustic_onset_check": onset_check,
         "coverage": res.get("coverage"),
         "segment_all": fit_info.get("segment_all"),
@@ -492,13 +703,20 @@ def cmd_sync(args: argparse.Namespace) -> None:
 
     # Path B: Standard linear/FPS auto or manual retime via sync_core.pipeline
     mode = "retime" if (args.scale is not None or args.offset_ms is not None) else "auto"
+    eff_anchors = args.anchors
+    if mode == "auto" and not eff_anchors and not getattr(args, "no_ocr_anchors", False) and args.reference:
+        auto_csv, _ = _ocr_auto_anchors_for_sup(
+            src_p, Path(args.reference).resolve(), out_dir, ref_encoding=args.reference_encoding
+        )
+        if auto_csv is not None:
+            eff_anchors = str(auto_csv)
     ns = _make_pipeline_ns(
         mode=mode,
         subtitle=str(src_p),
         out_dir=str(out_dir),
         video=args.video,
         reference=args.reference,
-        anchors=args.anchors,
+        anchors=eff_anchors,
         track_id=args.track_id,
         encoding=args.encoding,
         reference_encoding=args.reference_encoding,
@@ -865,6 +1083,7 @@ def main() -> None:
     p1.add_argument("--source-fps")
     p1.add_argument("--target-fps")
     p1.add_argument("--no-onset-check", action="store_true", help="Skip automatic acoustic onset check on small (<350ms) shifts")
+    p1.add_argument("--no-ocr-anchors", action="store_true", help="Disable 0-token RapidOCR auto-anchor matching on PGS .sup vs text reference")
     p1.add_argument("--out-dir", required=True)
     p1.add_argument("--json", action="store_true")
     p1.set_defaults(func=cmd_diagnose)
@@ -876,6 +1095,7 @@ def main() -> None:
     p2.add_argument("--video")
     p2.add_argument("--reference")
     p2.add_argument("--anchors")
+    p2.add_argument("--no-ocr-anchors", action="store_true", help="Disable 0-token RapidOCR auto-anchor matching on PGS .sup vs text reference")
     p2.add_argument("--track-id", type=int)
     p2.add_argument("--encoding")
     p2.add_argument("--reference-encoding")

@@ -16,20 +16,31 @@ def metrics(timeline,anchors,ids):
     r=np.array([float((timeline.exact(anchors[i].source)-anchors[i].target)*1000) for i in ids])
     return dict(n=len(ids),mae_ms=float(np.mean(abs(r))),rmse_ms=float(np.sqrt(np.mean(r*r))),max_abs_ms=float(max(abs(r))),median_ms=float(np.median(r)),p05_ms=float(np.percentile(r,5)),p95_ms=float(np.percentile(r,95)))
 
-def segmentation(anchors,ids):
+def segmentation(anchors,ids,quantum=Fraction(1001,24000)):
     if len(ids)<8:return dict(tested=False,strong=False,reason='Need >=8 independent anchors for split scan')
     x=np.array([float(anchors[i].source) for i in ids]);y=np.array([float(anchors[i].target) for i in ids]);n=len(x);xx=x-x.mean();A=np.column_stack([xx,np.ones(n)])
+    q_ms=max(25.0,float(quantum)*1000.0)
     def solve(mat,k):
-        r=mat@np.linalg.lstsq(mat,y,rcond=None)[0]-y
-        return n*math.log(max(float(r@r)/n,1e-20))+k*math.log(n)
-    base=solve(A,2);step=[];piece=[]
+        coef=np.linalg.lstsq(mat,y,rcond=None)[0]
+        r=mat@coef-y
+        return n*math.log(max(float(r@r)/n,1e-20))+k*math.log(n),coef,r
+    base,_,base_r=solve(A,2)
+    base_rmse_ms=float(np.sqrt(np.mean(base_r*base_r))*1000.0)
+    base_max_ms=float(np.max(np.abs(base_r))*1000.0)
+    step=[];piece=[]
     min_side=3 if n<20 else 5
     for split in range(min_side,n-min_side+1):
         flag=(np.arange(n)>=split).astype(float)
-        step.append((base-solve(np.column_stack([A,flag]),4),split))
-        piece.append((base-solve(np.column_stack([A,flag,flag*xx]),5),split))
-    sd,si=max(step);pd,pi=max(piece)
-    return dict(tested=True,strong=bool(max(sd,pd)>=10),step_delta_bic=sd,two_line_delta_bic=pd,step_between_seconds=[float(x[si-1]),float(x[si])],two_line_between_seconds=[float(x[pi-1]),float(x[pi])])
+        b_s,c_s,_=solve(np.column_stack([A,flag]),4)
+        b_p,c_p,_=solve(np.column_stack([A,flag,flag*xx]),5)
+        step.append((base-b_s,split,abs(float(c_s[2]))*1000.0))
+        piece.append((base-b_p,split,abs(float(c_p[2]))*1000.0))
+    sd,si,s_jump_ms=max(step,key=lambda t:t[0]);pd,pi,p_jump_ms=max(piece,key=lambda t:t[0])
+    # Suppress scale-invariant BIC false alarms when all residuals are already sub-frame quantization jitter
+    subframe_jitter=(base_rmse_ms<=q_ms and base_max_ms<=max(50.0,1.5*q_ms))
+    real_jump=(max(s_jump_ms,p_jump_ms)>=max(70.0,1.8*q_ms))
+    is_strong=bool(max(sd,pd)>=10 and (not subframe_jitter) and real_jump)
+    return dict(tested=True,strong=is_strong,step_delta_bic=sd,two_line_delta_bic=pd,step_jump_ms=round(s_jump_ms,2),base_rmse_ms=round(base_rmse_ms,2),step_between_seconds=[float(x[si-1]),float(x[si])],two_line_between_seconds=[float(x[pi-1]),float(x[pi])])
 
 def propose_piecewise_segments(anchors,max_segments=5,min_pts=None,bic_threshold=10.0):
     """Recursively partition anchors using BIC step/piecewise breakpoints to propose candidate
@@ -115,7 +126,7 @@ def fit(anchors,standards=(),*,source_end=None,quantum=Fraction(1001,24000),boot
     # Prefer independently supported shift/standard models only when free fit adds little.
     if eligible:label,chosen,cm=min(eligible,key=lambda v:(v[0]!='A',v[2]['rmse_ms']))
     else:label,chosen,cm='C',best,bm
-    allseg=segmentation(anchors,ids);inseg=segmentation(anchors,inside)
+    allseg=segmentation(anchors,ids,quantum=quantum);inseg=segmentation(anchors,inside,quantum=quantum)
     review=allseg['strong'] or inseg['strong'];poor=cm['rmse_ms']>250 or len(inside)<len(anchors)*.65
     if poor:review=True
     return dict(selected=chosen.json(),selected_model=label,selected_metrics=cm,models=models,comparisons=comparisons,inlier_ids=[anchors[i].id for i in inside],outlier_ids=[anchors[i].id for i in ids[~mask]],

@@ -38,6 +38,7 @@ from pgs_core import (
     find_default_font_dir,
     find_ffmpeg,
     fmt_tc,
+    generate_deterministic_autofixes,
     load_glossary,
     normalize_lang_code,
     parse_ref_sub,
@@ -368,10 +369,12 @@ def export_text_batches(
     forced_ref_path: Optional[Path] = None,
     review_mode: str = "review",
     spot_samples: int = 40,
+    skip_trivial: bool = True,
+    enable_autofix: bool = True,
 ) -> dict:
     """Export pure-text AI Agent proofreading slices (`review_batches.json` + `batches_in/`).
     Modes:
-      - `review` (default): 0-token full-film anomaly/term pre-scan + ultra-compact TSV batches (350 lines/batch -> 3-4 batches/film, sparse defect-only output).
+      - `review` (default): 0-token full-film anomaly/term pre-scan + 0-token autofixes + self-contained ultra-compact TSV batches (500 lines/batch -> 2-3 batches/film, sparse defect-only output).
       - `spot`: 0-token full-film pre-scan + 1 tiny stratified spot-check TSV (~40 lines + anomalies) with auto-escalation threshold.
       - `full`: legacy 120-line full-JSON batches with mandatory full-film `terms` echo.
     Schema is 100% compatible with `pgs_audit.py merge-batches` and `pgs_audit.py clip --from-json`!
@@ -385,7 +388,7 @@ def export_text_batches(
     mode = str(review_mode or "review").strip().lower()
     if mode not in ("review", "spot", "full"):
         mode = "review"
-    eff_lines_per_batch = int(lines_per_batch) if lines_per_batch is not None else (350 if mode == "review" else 120)
+    eff_lines_per_batch = int(lines_per_batch) if lines_per_batch is not None else (500 if mode == "review" else 120)
 
     resolved_origin, ref_lang = _resolve_ref_metadata(ref_path, explicit_origin=ref_origin)
     ref_cues = parse_ref_sub(ref_path) if ref_path else []
@@ -486,8 +489,14 @@ def export_text_batches(
         ref_origin=resolved_origin,
         source_audio_lang=source_audio_lang,
     )
-    prescan_path = out_dir / "prescan_summary.json"
-    prescan_path.write_text(json.dumps(prescan_summary, ensure_ascii=False, indent=2), encoding="utf-8")
+    autofix_edits: List[dict] = []
+    autofix_path: Optional[Path] = None
+    if mode == "review" and enable_autofix:
+        autofix_edits = generate_deterministic_autofixes(aligned_rows, ref_origin=resolved_origin, is_path_a=False)
+        if autofix_edits:
+            autofix_path = out_dir / "autofix_edits.json"
+            autofix_path.write_text(json.dumps(autofix_edits, ensure_ascii=False, indent=2), encoding="utf-8")
+    prescan_summary["autofix_edits_count"] = len(autofix_edits)
 
     index_path = out_dir / "text_audit_index.json"
     index_path.write_text(json.dumps(aligned_rows, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -529,11 +538,12 @@ def export_text_batches(
             prescan_summary=prescan_summary,
             is_path_a=False,
             page_prefix="chunk",
+            skip_trivial=skip_trivial,
         )
         protocol_text = (
-            "LOW-TOKEN 100% PURE-TEXT TRANSLATION REVIEW: Dispatch 1 lightweight fresh-context subagent (`Model: flash`) "
-            "per compact TSV batch (typically 3-4 batches/film). Read `input_json` + `tsv_path`, output ONLY actual defects "
-            "(`edits`/`inserts`; `terms` optional), then run `pgs_audit.py merge-batches` -> `clip` (disputed semantic conflicts only)."
+            "ULTRA-LOW-TOKEN 100% PURE-TEXT REVIEW: Dispatch 1 lightweight `flash` subagent per self-contained TSV batch "
+            "(typically 2-3 batches/film; 1 batch for TV episodes). Read ONLY `tsv_path` (metadata/glossary/rules in `#` header), "
+            "output ONLY actual defects using `row_idx`, then run `pgs_audit.py merge-batches` -> `clip` (disputed only)."
         )
     elif mode == "spot":
         spot_rows = select_spot_check_rows(aligned_rows, target_samples=max(10, int(spot_samples)))
@@ -551,6 +561,7 @@ def export_text_batches(
             prescan_summary=prescan_summary,
             is_path_a=False,
             page_prefix="chunk",
+            skip_trivial=False,
         )
         protocol_text = (
             "FAST STRATIFIED SPOT-CHECK: Inspect ONLY the single compact `B01_spot.tsv` directly in main context (0 subagents). "
@@ -653,6 +664,9 @@ def export_text_batches(
             "reports `edits`, `inserts`, AND `terms`, and writes `output_json` with status='done'. Then run `pgs_audit.py merge-batches`."
         )
 
+    prescan_path = out_dir / "prescan_summary.json"
+    prescan_path.write_text(json.dumps(prescan_summary, ensure_ascii=False, indent=2), encoding="utf-8")
+
     batches_path = out_dir / "review_batches.json"
     batches_doc = {
         "source_text_sub": str(src_path.resolve()),
@@ -665,6 +679,9 @@ def export_text_batches(
         "ref_lang": ref_lang,
         "text_audit_index": str(index_path.resolve()),
         "prescan_summary": str(prescan_path.resolve()),
+        "autofix_edits": str(autofix_path.resolve()) if autofix_path else None,
+        "autofix_edits_count": len(autofix_edits),
+        "skipped_trivial_rows_count": prescan_summary.get("skipped_trivial_rows_count", 0),
         "glossary_path": str(glossary_path.resolve()) if glossary_path else None,
         "glossary": glossary_disp,
         "cross_batch_watch_terms_count": len(global_watch),
@@ -691,11 +708,13 @@ def export_text_batches(
         "source_audio_lang": source_audio_lang,
         "ocr_typo_warning_injected": resolved_origin == "pgs_ocr",
         "prescan_counts": {
-            k: prescan_summary[k] for k in (
+            k: prescan_summary.get(k, 0) for k in (
                 "missing_gaps_count", "forced_overlap_count", "length_anomalies_count",
                 "text_glitches_count", "glossary_drifts_count", "suspected_term_splits_count",
+                "autofix_edits_count", "skipped_trivial_rows_count",
             )
         },
+        "autofix_edits": str(autofix_path.resolve()) if autofix_path else None,
         "batches_count": len(batches),
         "tsv_batches": tsv_paths,
         "cross_batch_watch_terms_count": len(global_watch),
@@ -733,7 +752,9 @@ def main() -> None:
     ap.add_argument("--forced-ref", help="Optional Forced .srt/.ass path to tag non-primary-language dialogue rows")
     ap.add_argument("--source-audio-lang", default="und", help="Original spoken audio language code (e.g. eng, jpn, kor, chi)")
     ap.add_argument("--glossary", help="Optional JSON glossary ({'SourceTerm': '大陆官译'}) injected into all text batches")
-    ap.add_argument("--batch-lines", type=int, default=None, help="Lines per text batch (default: 350 in `review` mode, 120 in `full` mode)")
+    ap.add_argument("--batch-lines", type=int, default=None, help="Lines per text batch (default: 500 in `review` mode, 120 in `full` mode)")
+    ap.add_argument("--no-skip-trivial", action="store_true", help="Keep uncontested 1-2 word trivial interjections (Yes/No/Okay) in review TSV")
+    ap.add_argument("--no-autofix", action="store_true", help="Disable 0-token deterministic auto-fixes (missing diacritics, stray HTML tags)")
     ap.add_argument("--font-dir", help="Directory containing 方正粗圆_GBK.ttf (for --verify)")
     ap.add_argument("--verify", action="store_true", help="Run ffmpeg+libass font load verification")
     ap.add_argument("--sample-png", help="Optional PNG path for --verify rendered frame")
@@ -1109,6 +1130,8 @@ def main() -> None:
             forced_ref_path=Path(args.forced_ref) if args.forced_ref else None,
             review_mode=args.review_mode,
             spot_samples=args.spot_samples,
+            skip_trivial=not args.no_skip_trivial,
+            enable_autofix=not args.no_autofix,
         )
 
     vres = None

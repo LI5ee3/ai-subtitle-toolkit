@@ -19,6 +19,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import unicodedata
 sys.dont_write_bytecode = True
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -2508,14 +2509,18 @@ def extract_cross_batch_watch_terms(
     secondary_batch_rows_map: Optional[Dict[str, List[dict]]] = None,
 ) -> Tuple[Dict[str, List[dict]], List[dict]]:
     """Scan all batches' reference/source texts (and optional secondary English ref for non-Latin works)
-    to extract proper nouns & terminology appearing across >= 2 batches (plus all glossary terms),
-    stripping SDH speaker labels and deduplicating fragmented ALL-CAPS components.
+    to extract proper nouns & terminology appearing across >= 2 batches (or >= 2 hits in single-batch
+    episodes/short clips, plus all glossary terms), stripping SDH speaker labels and deduplicating
+    fragmented ALL-CAPS components.
     Returns (per_batch_watch, global_watch_summary).
     """
     glossary_norm, g_disp = load_glossary(glossary_display) if glossary_display else ({}, {})
+    single_batch_mode = (len(batch_rows_map) <= 1)
     cand_batches: Dict[str, Dict[str, int]] = {}
     cand_rows: Dict[str, Dict[str, List[int]]] = {}
     cand_display: Dict[str, Dict[str, int]] = {}
+    lowercase_vocab: set = set()
+    sent_start_cands: List[Tuple[str, str, int]] = []
 
     def _record(raw_term: str, bid: str, row_idx: int) -> None:
         nk = normalize_term_key(raw_term)
@@ -2536,6 +2541,7 @@ def extract_cross_batch_watch_terms(
             cand_rows[nk][bid].append(row_idx)
 
     gloss_patterns = [(_compile_term_regex(g_term), g_term) for g_term in g_disp.keys()]
+    _sent_start_re = re.compile(r"(?:^|[.!?]\s+|-\s*)([A-Z][a-z]{2,}(?:-[A-Z][a-z]+)?)\b")
 
     def _scan_rows(rows_map: Dict[str, List[dict]]) -> None:
         for bid, rows in rows_map.items():
@@ -2548,6 +2554,9 @@ def extract_cross_batch_watch_terms(
                 clean = _strip_speaker_tags(re.sub(r"\{[^}]*\}|<[^>]+>", " ", txt))
                 if not clean:
                     continue
+
+                for lw in re.findall(r"\b[a-z]{3,}\b", clean):
+                    lowercase_vocab.add(lw)
 
                 # 1. Explicit glossary hits (always run, even on ALL-CAPS or CJK lines)
                 for rx, g_term in gloss_patterns:
@@ -2583,6 +2592,13 @@ def extract_cross_batch_watch_terms(
                             continue
                         _record(m.group(1), bid, ridx)
 
+                    # 4b. Collect sentence-initial proper noun candidates (filtered below: must appear >=2 times and NEVER lowercase)
+                    for m in _sent_start_re.finditer(clean):
+                        w = m.group(1)
+                        wl = w.casefold()
+                        if wl not in _TERM_STOPWORDS and wl not in _LEADING_PHRASE_STOPWORDS and len(w) >= 4:
+                            sent_start_cands.append((w, bid, ridx))
+
                 # 5. Japanese Katakana proper nouns (>= 3 chars, excluding common loanwords)
                 for m in _KATAKANA_PROPER_RE.finditer(clean):
                     kt = m.group(1).strip("・")
@@ -2593,15 +2609,31 @@ def extract_cross_batch_watch_terms(
     if secondary_batch_rows_map:
         _scan_rows(secondary_batch_rows_map)
 
-    # Keep terms appearing in >= 2 distinct batches OR in glossary
+    # Promote sentence-initial capitalized nouns that repeat >=2 times and NEVER appear lowercase in the script
+    if sent_start_cands:
+        ss_counts: Dict[str, int] = {}
+        for w, _, _ in sent_start_cands:
+            nk = normalize_term_key(w)
+            if nk and nk not in lowercase_vocab:
+                ss_counts[nk] = ss_counts.get(nk, 0) + 1
+        for w, bid, ridx in sent_start_cands:
+            nk = normalize_term_key(w)
+            if ss_counts.get(nk, 0) >= 2:
+                _record(w, bid, ridx)
+
+    # Keep terms appearing in >= 2 distinct batches (or >= 2 total hits in single-batch episodes) OR in glossary
     raw_global: List[dict] = []
     for nk, b_counts in cand_batches.items():
         in_gloss = nk in glossary_norm
-        if len(b_counts) < 2 and not in_gloss:
-            continue
+        total_hits = sum(b_counts.values())
+        if not in_gloss:
+            if single_batch_mode:
+                if total_hits < 2:
+                    continue
+            elif len(b_counts) < 2:
+                continue
         disp = glossary_norm[nk]["term"] if in_gloss else max(cand_display[nk].items(), key=lambda kv: kv[1])[0]
         batches_sorted = sorted(b_counts.keys())
-        total_hits = sum(b_counts.values())
         raw_global.append({
             "term": disp,
             "norm_key": nk,
@@ -3087,27 +3119,66 @@ def _group_det_boxes_into_lines(det_res: Sequence[Any]) -> Tuple[List[str], List
     return lines, scores
 
 
+def compute_sup_ocr_cache_key(sup_path: str | Path, box_cfg: Optional[dict] = None) -> str:
+    """Compute a deterministic cache key for local RapidOCR results on a .sup file."""
+    p = Path(sup_path)
+    h = hashlib.sha256()
+    with p.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    box_norm = {k: int(box_cfg[k]) for k in ("y_min", "y2_min", "y2_max", "h_max") if box_cfg and k in box_cfg}
+    h.update(json.dumps(box_norm, sort_keys=True).encode("utf-8"))
+    return h.hexdigest()[:24]
+
+
 def ocr_pgs_bottom_dialogues(
     merged_dlgs: Sequence[dict],
     low_conf_thr: float = 0.82,
     fallback_det_thr: float = 0.68,
+    cache_path: Optional[str | Path] = None,
+    cache_key: Optional[str] = None,
 ) -> Dict[int, dict]:
     """Run local 0-token RapidOCR over pixel-hash-deduped PGS bottom dialogues using
     alpha-band projection + batched `text_recognizer` (~67ms/dialogue) with automatic
-    per-line DBNet detection fallback on tricky/low-confidence bitmaps.
+    per-line DBNet detection fallback on tricky/low-confidence bitmaps and optional JSON caching.
     Returns {dlg_id: {ocr_zh, ocr_en, ocr_text, ocr_min_conf, ocr_avg_conf, low_ocr_conf}}.
     """
     if not merged_dlgs:
         return {}
+
+    cached_by_hash: Dict[str, dict] = {}
+    cp = Path(cache_path) if cache_path else None
+    if cp is not None and cache_key and cp.is_file():
+        try:
+            cdoc = json.loads(cp.read_text(encoding="utf-8-sig"))
+            if cdoc.get("cache_key") == cache_key and isinstance(cdoc.get("by_pix_hash"), dict):
+                cached_by_hash = dict(cdoc["by_pix_hash"])
+        except Exception:
+            cached_by_hash = {}
+
+    out: Dict[int, dict] = {}
+    todo_dlgs: List[dict] = []
+    for d in merged_dlgs:
+        ph = str(d.get("pix_hash") or "")
+        if ph and ph in cached_by_hash:
+            rec = dict(cached_by_hash[ph])
+            rec["low_ocr_conf"] = (not rec.get("ocr_text")) or (float(rec.get("ocr_min_conf", 0.0)) < low_conf_thr)
+            out[d["dlg_id"]] = rec
+        else:
+            todo_dlgs.append(d)
+
+    if not todo_dlgs:
+        return out
+
     ocr = _init_rapidocr()
     has_batch_rec = hasattr(ocr, "text_recognizer")
 
     all_crops: List[np.ndarray] = []
-    crop_owners: List[int] = []  # index into merged_dlgs
+    crop_owners: List[int] = []  # index into todo_dlgs
     dlg_full_rgba: Dict[int, np.ndarray] = {}
     need_det_indices: set = set()
 
-    for i, d in enumerate(merged_dlgs):
+    for i, d in enumerate(todo_dlgs):
         im_rgba, _ = render_objs_rgba(d["bot_objs"], d["pal"])
         rgba = np.array(im_rgba)
         dlg_full_rgba[i] = rgba
@@ -3134,7 +3205,7 @@ def ocr_pgs_bottom_dialogues(
                     per_dlg_lines.setdefault(owner_i, []).append((str(r[0][0]).strip(), float(r[0][1])))
 
     # Queue DBNet fallback ONLY for bitmaps that failed band projection or scored very low
-    for i in range(len(merged_dlgs)):
+    for i in range(len(todo_dlgs)):
         if i in need_det_indices:
             continue
         entries = per_dlg_lines.get(i, [])
@@ -3156,15 +3227,14 @@ def ocr_pgs_bottom_dialogues(
             if (not old_entries) or new_min >= old_min:
                 per_dlg_lines[i] = list(zip(d_lines, d_scores))
 
-    out: Dict[int, dict] = {}
-    for i, d in enumerate(merged_dlgs):
+    for i, d in enumerate(todo_dlgs):
         entries = [(t, sc) for t, sc in per_dlg_lines.get(i, []) if t]
         lines = [t for t, _ in entries]
         scores = [sc for _, sc in entries]
         zh_s, en_s, comb_s = _split_ocr_lines_zh_en(lines)
         min_c = round(min(scores), 3) if scores else 0.0
         avg_c = round(sum(scores) / len(scores), 3) if scores else 0.0
-        out[d["dlg_id"]] = {
+        rec = {
             "ocr_zh": zh_s,
             "ocr_en": en_s,
             "ocr_text": comb_s,
@@ -3172,7 +3242,202 @@ def ocr_pgs_bottom_dialogues(
             "ocr_avg_conf": avg_c,
             "low_ocr_conf": (not comb_s) or (min_c < low_conf_thr),
         }
+        out[d["dlg_id"]] = rec
+        ph = str(d.get("pix_hash") or "")
+        if ph:
+            cached_by_hash[ph] = rec
+
+    if cp is not None and cache_key:
+        try:
+            cp.parent.mkdir(parents=True, exist_ok=True)
+            cp.write_text(
+                json.dumps({"cache_key": cache_key, "by_pix_hash": cached_by_hash}, ensure_ascii=False, separators=(",", ":")),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
     return out
+
+
+_FANSUB_AD_RE = re.compile(
+    r"(?:本字幕由|仅供学习交流|严禁用于商业|禁止商用|免费分享|双语特效字幕|倾情奉献|倾情制作|"
+    r"翻译\s*[:：]|校对\s*[:：]|时间轴\s*[:：]|特效\s*[:：]|后期\s*[:：]|压制\s*[:：]|监制\s*[:：]|统筹\s*[:：]|听译\s*[:：]|"
+    r"招新|微信公众号|关注公众号|字幕组|官方微博|QQ群|电报群?|Telegram|https?://|www\.[a-z0-9\-]+\.)",
+    re.IGNORECASE,
+)
+
+
+def classify_nonbot_samples(
+    nonbot_samples: Sequence[dict],
+    canvas: Tuple[int, int] = (1920, 1080),
+    total_dur_sec: float = 0.0,
+    use_ocr: bool = True,
+) -> dict:
+    """0-token local classifier for non-bottom PGS clusters (signs/lyrics/credits vs fansub ads/marquees).
+    When RapidOCR is available and `use_ocr=True`, OCRs each non-bottom sample (~1-3s total),
+    detects ad keywords & opening/ending horizontal scrolling marquees, and synthesizes ready-to-use
+    `suggested_strip_regions` so the Agent only needs to visually confirm ad/uncertain candidates!
+    """
+    cw, ch = canvas
+    scale_y = ch / 1080.0
+    if not nonbot_samples:
+        return {
+            "ocr_used": False,
+            "classified_samples": [],
+            "ad_candidates_count": 0,
+            "uncertain_count": 0,
+            "clean_fx_count": 0,
+            "suggested_strip_regions": [],
+        }
+
+    ocr_texts: Dict[int, Tuple[str, float]] = {}
+    ocr_used = False
+    if use_ocr and find_rapidocr():
+        try:
+            ocr = _init_rapidocr()
+            has_batch_rec = hasattr(ocr, "text_recognizer")
+            crops: List[np.ndarray] = []
+            owners: List[int] = []
+            need_det: List[Tuple[int, np.ndarray]] = []
+            for i, s in enumerate(nonbot_samples):
+                im_rgba, _ = render_objs_rgba(s["objs"], s["pal"])
+                rgba = np.array(im_rgba)
+                cs, nd = _extract_rgba_line_crops(rgba)
+                if nd or not cs:
+                    need_det.append((i, rgba))
+                else:
+                    for c in cs:
+                        crops.append(c)
+                        owners.append(i)
+            per_s: Dict[int, List[Tuple[str, float]]] = {}
+            if crops and has_batch_rec:
+                bout, _ = ocr.text_recognizer(crops)
+                for oi, pair in zip(owners, bout or []):
+                    t = str(pair[0] or "").strip()
+                    sc = float(pair[1]) if len(pair) > 1 else 0.0
+                    if t:
+                        per_s.setdefault(oi, []).append((t, sc))
+            for i, rgba in need_det:
+                h, w, _ = rgba.shape
+                bg = Image.new("RGB", (w + 24, h + 24), (20, 24, 30))
+                bg.paste(Image.fromarray(rgba, "RGBA"), (12, 12), Image.fromarray(rgba, "RGBA"))
+                dres, _ = ocr(np.array(bg)[:, :, ::-1], use_det=True, use_cls=False)
+                dl, ds = _group_det_boxes_into_lines(dres)
+                if dl:
+                    per_s[i] = list(zip(dl, ds))
+            for i, entries in per_s.items():
+                txt = " / ".join(t for t, _ in entries if t)
+                mc = min((sc for _, sc in entries), default=0.0)
+                ocr_texts[i] = (txt, round(mc, 3))
+            ocr_used = True
+        except Exception:
+            ocr_used = False
+
+    max_t = max([total_dur_sec] + [float(s.get("end", 0.0)) for s in nonbot_samples] + [1.0])
+    # Pre-detect horizontal scrolling marquee runs in opening (<=180s) or ending (>=max_t-240s) narrow banners
+    marquee_idxs: set = set()
+    for i, s in enumerate(nonbot_samples):
+        st = float(s["start"])
+        h_norm = (float(s["y_bot"]) - float(s["y_top"])) / max(0.1, scale_y)
+        in_edge_window = (st <= 180.0) or (max_t >= 600.0 and st >= max_t - 240.0)
+        if not in_edge_window or h_norm > 95.0:
+            continue
+        boxes_i = [obj_bbox(r, od) for r, od in s["objs"]]
+        xi = min(b[0] for b in boxes_i)
+        near_same_y = 0
+        for j in range(max(0, i - 3), min(len(nonbot_samples), i + 4)):
+            if j == i:
+                continue
+            sj = nonbot_samples[j]
+            if abs(float(sj["start"]) - st) <= 6.0 and abs(float(sj["y_top"]) - float(s["y_top"])) <= 18.0:
+                boxes_j = [obj_bbox(r, od) for r, od in sj["objs"]]
+                xj = min(b[0] for b in boxes_j)
+                if abs(xj - xi) >= 20:
+                    near_same_y += 1
+        if near_same_y >= 2:
+            marquee_idxs.add(i)
+
+    classified: List[dict] = []
+    ad_rows: List[dict] = []
+    for i, s in enumerate(nonbot_samples):
+        txt, conf = ocr_texts.get(i, ("", 0.0))
+        boxes = [obj_bbox(r, od) for r, od in s["objs"]]
+        x1 = min(b[0] for b in boxes)
+        y1 = min(b[1] for b in boxes)
+        x2 = max(b[0] + b[2] for b in boxes)
+        y2 = max(b[1] + b[3] for b in boxes)
+        is_kw_ad = bool(txt and _FANSUB_AD_RE.search(txt))
+        is_mq = i in marquee_idxs
+        is_top_bar = is_top_bar_lyric_or_note([x1, y1, x2, y2], cw, ch)
+        st = float(s["start"])
+        in_edge_banner = ((st <= 120.0) or (max_t >= 600.0 and st >= max_t - 180.0)) and (y1 <= int(140 * scale_y))
+
+        if is_kw_ad or is_mq:
+            cat = "ad_candidate"
+            reason = "ad_keyword" if is_kw_ad else "scrolling_marquee"
+        elif ocr_used and txt and conf >= 0.78:
+            cat = "top_bar_lyric_or_note" if is_top_bar else "sign_or_fx"
+            reason = "clean_ocr_non_ad"
+        elif in_edge_banner:
+            cat = "uncertain"
+            reason = "edge_banner_verify"
+        else:
+            cat = "top_bar_lyric_or_note" if is_top_bar else ("sign_or_fx" if ocr_used else "uncertain")
+            reason = "layout_clean" if ocr_used else "no_ocr"
+
+        rec = {
+            "sample_idx": i,
+            "ev_id": s["ev_id"],
+            "start": round(st, 3),
+            "end": round(float(s["end"]), 3),
+            "tc": fmt_tc(st),
+            "bbox": [x1, y1, x2, y2],
+            "category": cat,
+            "reason": reason,
+            "ocr_text": txt[:120],
+            "ocr_conf": conf,
+        }
+        classified.append(rec)
+        if cat == "ad_candidate":
+            ad_rows.append(rec)
+
+    # Merge contiguous ad_candidate rows sharing compatible y-bands into suggested_strip_regions
+    suggested_regions: List[dict] = []
+    for r in ad_rows:
+        y1, y2 = r["bbox"][1], r["bbox"][3]
+        if (
+            suggested_regions
+            and (r["start"] - suggested_regions[-1]["t_end"]) <= 8.0
+            and abs(y1 - suggested_regions[-1]["y_min"]) <= int(60 * scale_y)
+        ):
+            reg = suggested_regions[-1]
+            reg["t_end"] = round(max(reg["t_end"], r["end"] + 0.5), 3)
+            reg["y_min"] = max(0, min(reg["y_min"], y1 - 8))
+            reg["y_max"] = min(ch, max(reg["y_max"], y2 + 8))
+            reg["ev_ids"].append(r["ev_id"])
+            if r["ocr_text"] and len(reg["sample_texts"]) < 3 and r["ocr_text"] not in reg["sample_texts"]:
+                reg["sample_texts"].append(r["ocr_text"])
+        else:
+            suggested_regions.append({
+                "t_start": round(max(0.0, r["start"] - 0.5), 3),
+                "t_end": round(r["end"] + 0.5, 3),
+                "y_min": max(0, y1 - 8),
+                "y_max": min(ch, y2 + 8),
+                "x_min": 0,
+                "x_max": cw,
+                "reason": r["reason"],
+                "ev_ids": [r["ev_id"]],
+                "sample_texts": [r["ocr_text"]] if r["ocr_text"] else [],
+            })
+
+    return {
+        "ocr_used": ocr_used,
+        "classified_samples": classified,
+        "ad_candidates_count": len(ad_rows),
+        "uncertain_count": sum(1 for c in classified if c["category"] == "uncertain"),
+        "clean_fx_count": sum(1 for c in classified if c["category"] in ("sign_or_fx", "top_bar_lyric_or_note")),
+        "suggested_strip_regions": suggested_regions,
+    }
 
 
 def ocr_sup_to_srt(sup_path: str | Path, out_srt: str | Path, box_cfg: Optional[dict] = None) -> int:
@@ -3239,6 +3504,247 @@ def _norm_en_cmp(s: str) -> str:
     return re.sub(r"[^a-z0-9\u00c0-\u024f]+", "", str(s or "").casefold())
 
 
+def _ascii_fold_cmp(s: str) -> str:
+    """Fold Latin diacritics (e.g. Señor -> senor, café -> cafe) to test exact diacritic-only drift."""
+    nfkd = unicodedata.normalize("NFKD", str(s or ""))
+    stripped = "".join(ch for ch in nfkd if not unicodedata.combining(ch))
+    return re.sub(r"[^a-z0-9]+", "", stripped.casefold())
+
+
+_STRAY_HTML_TAG_RE = re.compile(r"</?(?:i|b|u|font(?:\s+[^>]*)?)>", re.IGNORECASE)
+
+_CJK_NGRAM_STOPWORDS = {
+    "我们", "你们", "他们", "她们", "它们", "这个", "那个", "什么", "怎么", "没有", "可以",
+    "知道", "现在", "已经", "因为", "所以", "但是", "如果", "一下", "不是", "就是", "这里",
+    "那里", "大家", "一起", "还是", "应该", "必须", "不要", "不能", "不会", "觉得", "告诉",
+    "看到", "听到", "说话", "东西", "地方", "时候", "问题", "自己", "别人", "一直", "真的",
+    "其实", "可能", "或者", "然后", "最后", "以前", "以后", "今天", "明天", "昨天", "过来",
+    "回去", "出来", "进去", "起来", "下去", "这么", "那么", "为什么", "怎么样", "是不是",
+    "对不起", "没关系", "不知道", "没办法", "怎么办", "怎么样", "有可能",
+}
+
+# High-precision curated whitelist for trivial 1-2 word universal interjections/confirmations.
+# Only skipped when row has ZERO prescan flags, non-forced, high OCR confidence, and matching EN!
+_TRIVIAL_PAIR_WHITELIST: Dict[str, set] = {
+    "yeah": {"嗯", "是", "是的", "对", "好", "好的", "没错", "行", "好吧", "对啊", "是啊", "嗯嗯"},
+    "yes": {"是", "是的", "对", "好", "好的", "嗯", "没错", "行", "好的", "遵命"},
+    "yep": {"嗯", "是的", "对", "没错", "是"},
+    "yup": {"嗯", "是的", "对", "没错", "是"},
+    "uhhuh": {"嗯", "嗯哼", "对", "是"},
+    "no": {"不", "不是", "没有", "不行", "别", "不要", "没", "不对", "不会", "不用"},
+    "nope": {"不", "没有", "不是", "没", "不行"},
+    "nah": {"不", "不用", "算了", "没有", "别"},
+    "ok": {"好", "好的", "行", "没问题", "好吧", "可以", "知道了", "明白"},
+    "okay": {"好", "好的", "行", "没问题", "好吧", "可以", "知道了", "明白"},
+    "alright": {"好", "好的", "行", "好吧", "没问题", "可以"},
+    "allright": {"好", "好的", "行", "好吧", "没问题", "可以"},
+    "hey": {"嘿", "嗨", "喂", "你好", "哎"},
+    "hi": {"嗨", "你好", "嘿"},
+    "hello": {"你好", "喂", "嗨", "大家好", "哈喽"},
+    "what": {"什么", "啥", "嗯", "啊", "怎么了"},
+    "huh": {"嗯", "啊", "什么", "哈"},
+    "wait": {"等等", "等一下", "慢着", "等会", "等等我"},
+    "holdon": {"等等", "等一下", "坚持住", "稍等"},
+    "thanks": {"谢谢", "多谢", "谢了", "感谢"},
+    "thankyou": {"谢谢", "谢谢你", "多谢", "感谢", "谢谢您"},
+    "sorry": {"抱歉", "对不起", "不好意思"},
+    "excuseme": {"打扰一下", "不好意思", "借过", "请问", "抱歉", "对不起"},
+    "please": {"拜托", "请", "求你了", "拜托了"},
+    "comeon": {"快点", "来吧", "拜托", "走吧", "加油", "别这样"},
+    "bye": {"再见", "拜拜", "拜"},
+    "goodbye": {"再见", "拜拜", "永别了"},
+    "really": {"真的吗", "真的", "当真"},
+    "sure": {"当然", "好", "好的", "没问题", "行", "可以"},
+    "fine": {"好吧", "行", "好的", "没事", "挺好"},
+    "good": {"很好", "好", "不错", "好的"},
+    "great": {"太好了", "很好", "太棒了", "好极了"},
+    "nice": {"不错", "很好", "漂亮", "太棒了"},
+    "stop": {"停", "停下", "住手", "别动", "够了"},
+    "run": {"跑", "快跑"},
+    "go": {"走", "快走", "走吧", "去吧", "上"},
+    "wow": {"哇", "哇塞", "天哪"},
+    "whoa": {"哇", "慢着", "等等", "喔"},
+    "oh": {"哦", "噢", "啊", "喔"},
+    "ah": {"啊", "哦", "噢"},
+    "right": {"对", "没错", "好", "对吧", "是的", "好的"},
+    "well": {"嗯", "好吧", "那个", "这个"},
+    "why": {"为什么", "为啥", "干嘛"},
+    "who": {"谁", "哪位"},
+    "where": {"在哪", "哪里", "去哪"},
+    "when": {"什么时候", "何时"},
+    "look": {"看", "你看", "快看", "听着"},
+    "listen": {"听着", "听我说", "你听"},
+    "help": {"救命", "帮帮忙", "帮我"},
+}
+
+
+def is_trivial_ok_pair(row: dict) -> bool:
+    """Return True ONLY when a row is a high-confidence, uncontested 1-2 word universal
+    interjection/confirmation with matching EN and exact curated ZH.
+    Tolerates PP-OCRv4's naturally slightly lower CTC score (~0.60-0.80) on 1-2 char crops
+    ONLY when `ocr_en` matches `ref_text` 100% AND `ocr_zh` hits the exact whitelist!
+    """
+    non_ocr_flags = [f for f in (row.get("prescan_flags") or []) if f != "LOW_OCR"]
+    if non_ocr_flags or row.get("forced_overlap") or row.get("auto_fixed"):
+        return False
+    if row.get("missing_in_sup") or row.get("missing_in_sub"):
+        return False
+    if row.get("low_ocr_conf") and float(row.get("ocr_min_conf", 0.0)) < 0.60:
+        return False
+    ref_t = str(row.get("ref_text") or "").strip()
+    zh_t, sub_en = _extract_row_zh_en(row)
+    if not ref_t or not zh_t:
+        return False
+    if sub_en and _norm_en_cmp(sub_en) != _norm_en_cmp(ref_t):
+        return False
+    if row.get("low_ocr_conf") and not sub_en:
+        return False
+    en_key = _norm_en_cmp(ref_t)
+    allowed_zh = _TRIVIAL_PAIR_WHITELIST.get(en_key)
+    if not allowed_zh:
+        return False
+    zh_clean = re.sub(r"[\s，。！？、…,.!?\-\"'“”‘’]+", "", zh_t)
+    if not zh_clean or len(zh_clean) > 6:
+        return False
+    return zh_clean in allowed_zh
+
+
+def _detect_term_translation_split(
+    zh_lines: Sequence[str],
+    glossary_zh: Optional[str] = None,
+) -> Tuple[Optional[str], List[dict], bool]:
+    """Frequency-based CJK n-gram clustering for proper-noun split detection.
+    Unlike naive 100% intersection (which false-alarms whenever 1 line uses a pronoun),
+    this finds the dominant CJK translation and flags a split ONLY when a competing
+    non-overlapping translation appears in >= 2 lines, or glossary_zh is missed, or
+    >= 5 lines have severely fragmented (<30%) top-ngram coverage.
+    Returns (dominant_stem, competing_variants, is_suspected_split).
+    """
+    n_lines = len(zh_lines)
+    if n_lines < 2:
+        return None, [], False
+    if glossary_zh:
+        g_hits = sum(1 for z in zh_lines if glossary_zh in z)
+        g_miss = n_lines - g_hits
+        if g_miss > 0:
+            return glossary_zh, [], True
+        return glossary_zh, [], False
+
+    # Count document frequency (unique line occurrences) of CJK 2..6-grams
+    ngram_lines: Dict[str, set] = {}
+    for li, z in enumerate(zh_lines):
+        seen_in_line: set = set()
+        for run in re.findall(r"[\u4e00-\u9fff]{2,}", z):
+            max_k = min(6, len(run))
+            for k in range(2, max_k + 1):
+                for pos in range(0, len(run) - k + 1):
+                    g = run[pos : pos + k]
+                    if g in _CJK_NGRAM_STOPWORDS or g in seen_in_line:
+                        continue
+                    seen_in_line.add(g)
+                    ngram_lines.setdefault(g, set()).add(li)
+
+    cands = [(g, lines_set) for g, lines_set in ngram_lines.items() if len(lines_set) >= 2]
+    if not cands:
+        return None, [], (n_lines >= 5)
+
+    # Sort by doc frequency DESC, then length DESC; prune substrings dominated by longer n-gram
+    cands.sort(key=lambda x: (-len(x[1]), -len(x[0]), x[0]))
+    pruned: List[Tuple[str, set]] = []
+    for g, lset in cands:
+        dominated = False
+        for pg, plset in pruned:
+            if g in pg and len(lset & plset) >= int(0.8 * len(lset)):
+                dominated = True
+                break
+        if not dominated:
+            pruned.append((g, lset))
+
+    dom_g, dom_lines = pruned[0]
+    dom_cov = len(dom_lines) / n_lines
+    if dom_cov < 0.30 and n_lines >= 5:
+        return dom_g, [], True
+
+    # Look for a genuine competing translation on lines where dominant translation is ABSENT
+    competing: List[dict] = []
+    for g, lset in pruned[1:]:
+        if g in dom_g or dom_g in g:
+            continue
+        disjoint = lset - dom_lines
+        if len(disjoint) >= 2:
+            # Prefer variants sharing >= 1 CJK char (e.g. 斯塔克 vs 史塔克, 奥斯本 vs 奥兹本) OR high disjoint share
+            shares_char = bool(set(g) & set(dom_g))
+            if shares_char or (len(disjoint) >= 3 and (len(disjoint) / n_lines) >= 0.25):
+                competing.append({"variant": g, "disjoint_hits": len(disjoint)})
+                if len(competing) >= 3:
+                    break
+
+    return dom_g, competing, bool(competing)
+
+
+def generate_deterministic_autofixes(
+    aligned_rows: Sequence[dict],
+    ref_origin: str = "text",
+    is_path_a: bool = False,
+) -> List[dict]:
+    """Generate 0-token deterministic Tier-1 edits (missing official Latin diacritics when
+    ref_origin=='text' and ASCII-folded text is identical, or stray raw HTML tags like <i>).
+    Marks auto-fixed rows with `row['auto_fixed'] = True`.
+    """
+    autofixes: List[dict] = []
+    for row in aligned_rows:
+        if row.get("missing_in_sup") or row.get("missing_in_sub") or row.get("forced_overlap") or row.get("low_ocr_conf"):
+            continue
+        ref_t = str(row.get("ref_text") or "").strip()
+        zh_t, sub_en = _extract_row_zh_en(row)
+        if not zh_t and not sub_en:
+            continue
+
+        new_zh = zh_t
+        new_en = sub_en
+        reasons: List[str] = []
+        vkind = "format"
+
+        # 1. Strip stray HTML markup (<i>, </i>, <b>, <font...>)
+        if _STRAY_HTML_TAG_RE.search(new_zh):
+            new_zh = _STRAY_HTML_TAG_RE.sub("", new_zh).strip()
+            reasons.append("strip_stray_html_zh")
+        if _STRAY_HTML_TAG_RE.search(new_en):
+            new_en = _STRAY_HTML_TAG_RE.sub("", new_en).strip()
+            reasons.append("strip_stray_html_en")
+
+        # 2. Restore missing official Latin diacritics when ref_origin == 'text' and ASCII-folded text matches 100%
+        if ref_origin == "text" and ref_t and new_en:
+            ref_diac = set(_LATIN_DIACRITIC_RE.findall(ref_t))
+            if ref_diac and not ref_diac.issubset(set(_LATIN_DIACRITIC_RE.findall(new_en))):
+                if _ascii_fold_cmp(new_en) and _ascii_fold_cmp(new_en) == _ascii_fold_cmp(ref_t):
+                    new_en = ref_t
+                    vkind = "diacritic"
+                    reasons.append("restore_latin_diacritic")
+
+        if reasons and (new_zh != zh_t or new_en != sub_en):
+            row["auto_fixed"] = True
+            ed = {
+                "row_idx": row.get("row_idx"),
+                "ref_id": row.get("ref_id"),
+                "start_sec": row.get("sup_start") if is_path_a else row.get("start_sec"),
+                "zh": new_zh,
+                "en": new_en,
+                "verify_kind": vkind,
+                "auto_fixed": True,
+                "source_batch": "__AUTOFIX__",
+                "note": "0-token auto-fix: " + ", ".join(reasons),
+            }
+            if is_path_a and row.get("sup_event_id") is not None:
+                ed["sup_event_id"] = row["sup_event_id"]
+            if not is_path_a and row.get("line_num") is not None:
+                ed["line_num"] = row["line_num"]
+            if ed["start_sec"] is None:
+                ed["start_sec"] = row.get("ref_start")
+            autofixes.append(ed)
+    return autofixes
+
+
 def _row_compact_id(row: dict) -> str:
     """Short stable identifier printed in column 1 of review TSVs."""
     parts = []
@@ -3262,6 +3768,7 @@ def prescan_aligned_rows(
 ) -> dict:
     """Deterministic 0-token full-film anomaly & terminology pre-scanner shared by Path A & Path B.
     Mutates each row in-place to add `prescan_flags` (list of terse codes like MISS/FORCED/LEN/GLITCH/GLOSS/LOW_OCR/TERM?).
+    Uses frequency n-gram clustering for TERM? splits (eliminates pronoun-omission false alarms).
     """
     glossary_norm = glossary_norm or {}
     is_zh_orig = normalize_lang_code(source_audio_lang) == "zh"
@@ -3342,7 +3849,7 @@ def prescan_aligned_rows(
         if flags:
             row["prescan_flags"] = flags
 
-    # 0-token full-film proper-noun co-occurrence & suspected split detector
+    # 0-token full-film proper-noun co-occurrence & frequency-clustered split detector
     target_terms: Dict[str, Tuple[str, Optional[str]]] = {}
     for nk, g in glossary_norm.items():
         target_terms[nk] = (g["term"], g["zh"])
@@ -3375,19 +3882,21 @@ def prescan_aligned_rows(
                 zh_lines.append(zh_t)
         if len(hits) < 2:
             continue
-        common_stem = _longest_common_cjk_sub(zh_lines, min_len=2)
+        dom_stem, competing, is_split = _detect_term_translation_split(zh_lines, glossary_zh=g_zh)
         g_miss = sum(1 for z in zh_lines if g_zh and g_zh not in z) if g_zh else 0
         rec = {
             "term": disp,
             "norm_key": nk,
             "hits_count": len(hits),
             "glossary_zh": g_zh,
-            "common_cjk_stem": common_stem,
+            "common_cjk_stem": dom_stem,
+            "competing_variants": competing,
             "glossary_mismatches": g_miss,
-            "samples": hits[:8],
+            "row_idxs": [h["row_idx"] for h in hits],
+            "samples": hits[:6],
         }
         term_cooccurrence.append(rec)
-        if (common_stem is None) or (g_miss > 0):
+        if is_split:
             suspected_term_splits.append(rec)
             for h in hits[:12]:
                 r_obj = row_by_idx.get(h["row_idx"])
@@ -3495,10 +4004,15 @@ def write_compact_tsv_batches(
     prescan_summary: dict,
     is_path_a: bool = False,
     page_prefix: str = "chunk",
+    skip_trivial: bool = True,
 ) -> Tuple[List[dict], List[str]]:
-    """Write ultra-compact TSV text review batches (`B0X_review.tsv` + tiny `B0X_input.json`).
-    Omits redundant `sub_en` whenever it matches `ref_text` (cutting ~35-40% tokens) and instructs
-    sparse defect-only output + tiered audio classification (`typo/term/polish` skip audio).
+    """Write ultra-compact, self-contained TSV text review batches (`B0X_review.tsv` + slim `B0X_input.json`).
+    Optimizations:
+      - 1-file read: all batch metadata, filtered glossary & rules embedded as `#` header lines in TSV.
+      - Drops redundant per-row TIME column (emits `# @HH:MM` markers every ~30 rows + `MISS@HH:MM:SS` on missing rows).
+      - Uses bare integer `row_idx` in Col 1 (auto-resolved to exact `sup_event_id`/`line_num`/`start_sec` by `merge-batches`).
+      - Omits redundant `SUB_EN` when matching `REF`, filters `glossary` & `splits` per batch, and skips uncontested
+        trivial 1-2 word interjection pairs (`Yes/No/Okay`) when `skip_trivial=True`.
     Returns (batches_manifest_list, tsv_paths).
     """
     batches_in_dir.mkdir(parents=True, exist_ok=True)
@@ -3507,32 +4021,24 @@ def write_compact_tsv_batches(
     batches: List[dict] = []
     tsv_paths: List[str] = []
 
-    audio_tier_rule = (
-        "TIERED AUDIO RULE (keep audio clips minimal, typically 2-8/film): "
-        "Use verify_kind='typo'|'term'|'diacritic'|'punctuation'|'polish' for deterministic fixes where official text ref is unambiguous (ZERO audio clips needed). "
-        "Use verify_kind='mistranslation'|'missing'|'disputed' ONLY when third-party meaning genuinely conflicts with spoken dialogue, a line seems omitted, "
-        "row has FORCED flag, or ref_origin='pgs_ocr' is ambiguous."
-    )
-    sparse_rule = (
-        "SPARSE DEFECT-ONLY OUTPUT: Read the compact TSV at `tsv_path`. Report ONLY rows with real translation/typo/term/omission defects in `edits` or `inserts`. "
-        "Do NOT echo unchanged rows or full-film `terms` (Python already tracks full-text terminology at 0 tokens)."
-    )
-    if is_path_a and review_mode == "review":
-        sparse_rule += (
-            " NOTE: `ZH`/`SUB_EN` came from local RapidOCR of PGS bitmaps; flag genuine mistranslations, suspected OCR/typo defects, and missing lines — "
-            "all flagged edits + LOW_OCR rows will be confirmed against original SUP bitmaps via `pgs_audit.py proof-sheet` before patching."
-        )
+    gloss_compiled = [(g_term, g_zh, _compile_term_regex(g_term)) for g_term, g_zh in (glossary_disp or {}).items()]
+    all_splits = prescan_summary.get("suspected_term_splits") or []
 
-    id_example = (
-        {"sup_event_id": 456, "ref_id": 123, "start_sec": "00:12:34.500", "zh": "修订后中文", "en": "Original English.", "verify_kind": "typo|term|diacritic|polish|mistranslation|disputed", "note": "原因简述"}
-        if is_path_a else
-        {"line_num": 42, "ref_id": 42, "start_sec": "00:04:12.500", "zh": "修订后中文", "en": "Original English.", "verify_kind": "typo|term|diacritic|polish|mistranslation|disputed", "note": "原因简述"}
-    )
+    # Filter out trivial 1-2 word uncontested confirmations (only in `review` mode when skip_trivial=True)
+    filtered_rows: List[dict] = []
+    skipped_trivial_total = 0
+    for r in rows:
+        if skip_trivial and review_mode == "review" and is_trivial_ok_pair(r):
+            skipped_trivial_total += 1
+            continue
+        filtered_rows.append(r)
 
-    total_rows = len(rows)
+    prescan_summary["skipped_trivial_rows_count"] = skipped_trivial_total
+
+    total_rows = len(filtered_rows)
     chunk_starts = list(range(0, max(1, total_rows), step))
     for b_idx, start_i in enumerate(chunk_starts, 1):
-        chunk = list(rows[start_i : start_i + step])
+        chunk = list(filtered_rows[start_i : start_i + step])
         bid = f"B{b_idx:02d}"
         page_token = f"{page_prefix}_{b_idx:02d}"
         tsv_name = f"{bid}_{'spot' if review_mode == 'spot' else 'review'}.tsv"
@@ -3540,27 +4046,68 @@ def write_compact_tsv_batches(
         in_p = batches_in_dir / f"{bid}_input.json"
         out_p = batches_out_dir / f"{bid}_output.json"
 
-        tsv_lines = ["# ID\tTIME\tFLAGS\tREF\tZH\tSUB_EN(only_if_diff)"]
-        batch_anomalies = []
+        # Filter glossary and suspected splits strictly to terms appearing in THIS batch
+        chunk_row_idxs = {r.get("row_idx") for r in chunk}
+        chunk_text_blob = "\n".join(str(r.get("ref_text") or "") for r in chunk)
+        batch_glossary = {
+            g_term: g_zh for g_term, g_zh, rx in gloss_compiled if rx.search(chunk_text_blob)
+        }
+        batch_splits = []
+        for sp in all_splits:
+            sp_ridxs = set(sp.get("row_idxs") or [])
+            if sp_ridxs & chunk_row_idxs:
+                batch_splits.append({
+                    "term": sp["term"],
+                    "dominant": sp.get("common_cjk_stem"),
+                    "variants": [v["variant"] for v in (sp.get("competing_variants") or [])],
+                    "glossary_zh": sp.get("glossary_zh"),
+                })
+
+        tsv_lines = [
+            f"# BATCH={bid} PAGE={page_token} MODE={review_mode} AUDIO_LANG={source_audio_lang} REF_ORIGIN={ref_origin} OUT={out_p.resolve()}",
+        ]
+        if batch_glossary:
+            tsv_lines.append("# GLOSSARY=" + json.dumps(batch_glossary, ensure_ascii=False, separators=(",", ":")))
+        if batch_splits:
+            tsv_lines.append("# SPLITS=" + json.dumps(batch_splits[:10], ensure_ascii=False, separators=(",", ":")))
+        if review_rules:
+            tsv_lines.append("# RULES=" + " | ".join(review_rules))
+        tsv_lines.append(
+            "# OUT_JSON: {batch_id,pages:[PAGE],status:'done',edits:[{row_idx,zh,en?,verify_kind:'typo|term|diacritic|polish|mistranslation|disputed',note}],inserts:[{start_sec,end_sec,zh,en,verify_kind:'missing',note}],terms:[]}"
+        )
+        tsv_lines.append("# COLS: ROW\tFLAGS\tREF\tZH\t[SUB_EN_IF_DIFF]")
+
+        anomalies_count = 0
         forced_cnt_b = 0
-        for r in chunk:
-            rid_s = _row_compact_id(r)
-            tc_s = (r.get("ref_tc") or r.get("sup_tc") or r.get("start_tc") or "00:00:00.000")[:8]
+        last_tc_marker = ""
+        for local_i, r in enumerate(chunk):
+            ridx = r.get("row_idx", start_i + local_i + 1)
+            tc_full = (r.get("ref_tc") or r.get("sup_tc") or r.get("start_tc") or "00:00:00.000")[:8]
+            if local_i % 30 == 0 and tc_full[:5] != last_tc_marker:
+                tsv_lines.append(f"# @{tc_full[:5]}")
+                last_tc_marker = tc_full[:5]
+
             fl_list = list(r.get("prescan_flags") or [])
             if r.get("forced_overlap"):
                 forced_cnt_b += 1
+            if fl_list:
+                anomalies_count += 1
+            if r.get("auto_fixed"):
+                fl_list = [f for f in fl_list if f != "GLITCH"] + ["AUTOFIXED"]
+            if "MISS" in fl_list:
+                fl_list = [f"MISS@{tc_full}" if f == "MISS" else f for f in fl_list]
             fl_s = ",".join(fl_list)
+
             ref_s = re.sub(r"[\t\r\n]+", " ", str(r.get("ref_text") or "")).strip()
             zh_s, sub_en = _extract_row_zh_en(r)
             zh_s = re.sub(r"[\t\r\n]+", " ", zh_s).strip()
             sub_en = re.sub(r"[\t\r\n]+", " ", sub_en).strip()
-            # Omit redundant sub_en when identical to ref (cuts ~35-40% text tokens)
-            if not sub_en or (ref_s and _norm_en_cmp(sub_en) == _norm_en_cmp(ref_s)):
-                tsv_lines.append(f"{rid_s}\t{tc_s}\t{fl_s}\t{ref_s}\t{zh_s}")
+
+            # Omit redundant sub_en when identical to ref (or already 0-token auto-fixed)
+            if not sub_en or r.get("auto_fixed") or (ref_s and _norm_en_cmp(sub_en) == _norm_en_cmp(ref_s)):
+                tsv_lines.append(f"{ridx}\t{fl_s}\t{ref_s}\t{zh_s}")
             else:
-                tsv_lines.append(f"{rid_s}\t{tc_s}\t{fl_s}\t{ref_s}\t{zh_s}\t{sub_en}")
-            if fl_list:
-                batch_anomalies.append({"id": rid_s, "tc": tc_s, "flags": fl_list})
+                tsv_lines.append(f"{ridx}\t{fl_s}\t{ref_s}\t{zh_s}\t{sub_en}")
 
         tsv_p.write_text("\n".join(tsv_lines) + "\n", encoding="utf-8")
         tsv_paths.append(str(tsv_p.resolve()))
@@ -3568,6 +4115,7 @@ def write_compact_tsv_batches(
         t0 = (chunk[0].get("ref_tc") or chunk[0].get("sup_tc") or chunk[0].get("start_tc") or "00:00:00.000") if chunk else "00:00:00.000"
         t1 = (chunk[-1].get("ref_tc") or chunk[-1].get("sup_tc") or chunk[-1].get("start_tc") or "00:00:00.000") if chunk else "00:00:00.000"
 
+        # Ultra-slim input JSON (subagents only need to read `tsv_path` directly!)
         in_doc = {
             "batch_id": bid,
             "pages": [page_token],
@@ -3582,23 +4130,9 @@ def write_compact_tsv_batches(
             "ref_origin": ref_origin,
             "ref_lang": ref_lang,
             "forced_overlap_rows_count": forced_cnt_b,
-            "glossary": glossary_disp,
+            "glossary": batch_glossary,
+            "suspected_term_splits": batch_splits[:10],
             "review_rules": review_rules,
-            "sparse_output_rule": sparse_rule,
-            "audio_tier_rule": audio_tier_rule,
-            "prescan_anomalies_in_batch": batch_anomalies[:40],
-            "suspected_term_splits": prescan_summary.get("suspected_term_splits", [])[:15],
-            "output_schema": {
-                "batch_id": bid,
-                "pages": [page_token],
-                "status": "done",
-                "edits": [id_example],
-                "inserts": [
-                    {"start_sec": "00:05:10.000", "end_sec": "00:05:12.000", "zh": "漏句中文", "en": "Missing English.", "verify_kind": "missing", "note": "漏译补录"}
-                ],
-                "terms": [],
-                "notes": "",
-            },
         }
         in_p.write_text(json.dumps(in_doc, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
         batches.append({
@@ -3611,7 +4145,7 @@ def write_compact_tsv_batches(
             "rows_count": len(chunk),
             "t_start": t0,
             "t_end": t1,
-            "anomalies_count": len(batch_anomalies),
+            "anomalies_count": anomalies_count,
             "status": "pending",
             "edits": [],
             "inserts": [],

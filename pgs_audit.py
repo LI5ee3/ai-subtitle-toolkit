@@ -38,6 +38,8 @@ from pgs_core import (
     analyze_term_consistency,
     bottom_pixel_hash,
     calibrate_dialogue_box,
+    classify_nonbot_samples,
+    compute_sup_ocr_cache_key,
     emit_agent_json,
     ensure_utf8_console,
     extract_cross_batch_watch_terms,
@@ -59,6 +61,7 @@ from pgs_core import (
     find_seconv,
     find_super_pkg,
     fmt_tc,
+    generate_deterministic_autofixes,
     is_placeholder_ref_text,
     is_top_bar_lyric_or_note,
     item_requires_audio,
@@ -349,7 +352,43 @@ def cmd_probe(args: argparse.Namespace) -> None:
         if not args.json:
             print(f"\nSaved probe JSON -> {args.out_json}")
     if args.json:
-        emit_agent_json({"status": "PASS", "files": report, "external_subtitles": ext_subs})
+        out_files = report
+        if not getattr(args, "full_streams", False):
+            out_files = []
+            for it in report:
+                a_all = it["audio"]
+                s_all = it["subtitle"]
+                if len(a_all) + len(s_all) <= 12:
+                    out_files.append(it)
+                    continue
+                rec = it["recommendations"]
+                rec_a_ord = int(rec.get("recommended_audio_index", 0))
+                rec_ref_raw = rec.get("recommended_ref_stream")
+                rec_ref_idx = rec_ref_raw.get("index") if isinstance(rec_ref_raw, dict) else rec_ref_raw
+                forced_idxs = {f.get("index") if isinstance(f, dict) else f for f in rec.get("forced_streams", [])}
+                # Keep recommended audio + top 5 non-AD tracks
+                a_keep = []
+                for ord_i, a in enumerate(a_all):
+                    if ord_i == rec_a_ord or (not a.get("visual_impaired") and len(a_keep) < 6):
+                        a_keep.append(a)
+                # Keep recommended ref, forced tracks, and zh/en tracks (up to 10)
+                s_keep = []
+                for s in s_all:
+                    lg = normalize_lang_code(s.get("lang", ""))
+                    if s["index"] == rec_ref_idx or s["index"] in forced_idxs or lg in ("zh", "en"):
+                        s_keep.append(s)
+                if len(s_keep) > 10:
+                    prio = [s for s in s_keep if s["index"] == rec_ref_idx or s["index"] in forced_idxs]
+                    rest = [s for s in s_keep if s not in prio]
+                    s_keep = prio + rest[: max(0, 10 - len(prio))]
+                it_lean = dict(it)
+                it_lean["audio"] = a_keep
+                it_lean["subtitle"] = s_keep
+                it_lean["audio_total_count"] = len(a_all)
+                it_lean["subtitle_total_count"] = len(s_all)
+                it_lean["streams_compacted"] = True
+                out_files.append(it_lean)
+        emit_agent_json({"status": "PASS", "files": out_files, "external_subtitles": ext_subs})
 
 
 # ------------------ Subcommand: extract-sup ------------------
@@ -817,11 +856,14 @@ def cmd_sheets(args: argparse.Namespace) -> None:
             "Install via `pip install rapidocr-onnxruntime` to cut ~90% vision tokens."
         )
 
-    # 2b. Optional 0-token local RapidOCR of all pixel-hash-deduped bottom dialogues
+    # 2b. Optional 0-token local RapidOCR (with disk cache keyed by sup_sha256 + box_cfg)
+    ocr_cache_key = compute_sup_ocr_cache_key(args.sup, box_cfg)
+    ocr_cache_path = out_dir.parent / "ocr_cache.json"
     ocr_map: Dict[int, dict] = {}
-    run_local_ocr = (eff_mode == "review") or (eff_mode == "spot" and bool(getattr(args, "spot_ocr", False)) and bool(rapid_pkg))
-    if run_local_ocr and merged:
-        ocr_map = ocr_pgs_bottom_dialogues(merged)
+    spot_use_tsv = (eff_mode == "spot") and bool(rapid_pkg) and (not bool(getattr(args, "spot_vision", False)))
+    run_full_ocr = (eff_mode == "review") or (eff_mode == "spot" and bool(getattr(args, "spot_ocr", False)) and bool(rapid_pkg))
+    if run_full_ocr and merged:
+        ocr_map = ocr_pgs_bottom_dialogues(merged, cache_path=ocr_cache_path, cache_key=ocr_cache_key)
 
     # 2c. Build complete ground-truth audit_index across 100% of aligned rows (independent of PNG rendering)
     per_page = args.per_page
@@ -870,7 +912,7 @@ def cmd_sheets(args: argparse.Namespace) -> None:
 
     # Extract cross-film watch_terms and run 0-token anomaly/gap/terminology pre-scan
     bsize = max(1, int(args.batch_size))
-    batch_lines_tsv = max(40, int(getattr(args, "batch_lines", 350)))
+    batch_lines_tsv = max(40, int(getattr(args, "batch_lines", 500)))
     virtual_step = (per_page * bsize) if eff_mode == "full-vision" else batch_lines_tsv
     virt_rows_map: Dict[str, List[dict]] = {}
     virt_sec_map: Dict[str, List[dict]] = {}
@@ -897,12 +939,21 @@ def cmd_sheets(args: argparse.Namespace) -> None:
         ref_origin=ref_origin,
         source_audio_lang=source_audio_lang,
     )
-    prescan_path = out_dir / "prescan_summary.json"
-    prescan_path.write_text(json.dumps(prescan_summary, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    # 2d. 0-token deterministic auto-fixes (missing Latin diacritics when ref_origin=='text', stray HTML tags)
+    autofix_edits: List[dict] = []
+    autofix_path: Optional[Path] = None
+    if eff_mode == "review" and not bool(getattr(args, "no_autofix", False)):
+        autofix_edits = generate_deterministic_autofixes(audit_index, ref_origin=ref_origin, is_path_a=True)
+        if autofix_edits:
+            autofix_path = out_dir / "autofix_edits.json"
+            autofix_path.write_text(json.dumps(autofix_edits, ensure_ascii=False, indent=2), encoding="utf-8")
+    prescan_summary["autofix_edits_count"] = len(autofix_edits)
 
     # 3. Render PNG sheets ONLY when required by mode:
     #    - review: 0 full-film PNG sheets (compact TSV + later 1-2 PNG `proof-sheet`!)
-    #    - spot: ONLY 1-2 stratified spot-check PNG sheets (`spot_p01.png`, `spot_p02.png`)
+    #    - spot (default w/ RapidOCR): fast subset RapidOCR on ONLY the ~40 sampled rows (~2.5s) -> 1 tiny TSV (0 PNGs!)
+    #    - spot (--spot-vision or no RapidOCR): ONLY 1-2 stratified PNG sheets (`spot_p01.png`)
     #    - full-vision: all `p01.png..pNN.png` sheets
     #    - style-only: 0 review sheets
     font_sm = load_ui_font(17, bold=False)
@@ -1000,24 +1051,84 @@ def cmd_sheets(args: argparse.Namespace) -> None:
         pages, page_meta = _render_sheet_pages(audit_index, "p", "Audit Page")
     elif eff_mode == "spot":
         spot_rows = select_spot_check_rows(audit_index, target_samples=int(getattr(args, "spot_samples", 40)))
-        pages, page_meta = _render_sheet_pages(spot_rows, "spot_p", "Spot-Check Page")
+        if spot_use_tsv:
+            # Fast subset OCR on ONLY the ~40 sampled rows (~2.5s locally) -> 0 vision tokens!
+            dlg_by_id = {d["dlg_id"]: d for d in merged}
+            need_dlgs = []
+            seen_d: set = set()
+            for sr in spot_rows:
+                did = sr.get("sup_dlg_id")
+                if did is not None and did not in ocr_map and did in dlg_by_id and did not in seen_d:
+                    need_dlgs.append(dlg_by_id[did])
+                    seen_d.add(did)
+            if need_dlgs:
+                sub_ocr = ocr_pgs_bottom_dialogues(need_dlgs, cache_path=ocr_cache_path, cache_key=ocr_cache_key)
+                ocr_map.update(sub_ocr)
+            idx_by_r = {r["row_idx"]: r for r in audit_index}
+            for sr in spot_rows:
+                did = sr.get("sup_dlg_id")
+                if did is not None and did in ocr_map:
+                    om = ocr_map[did]
+                    upd = {
+                        "ocr_zh": om["ocr_zh"], "ocr_en": om["ocr_en"], "ocr_text": om["ocr_text"],
+                        "ocr_min_conf": om["ocr_min_conf"], "low_ocr_conf": om["low_ocr_conf"],
+                    }
+                    sr.update(upd)
+                    if sr["row_idx"] in idx_by_r:
+                        idx_by_r[sr["row_idx"]].update(upd)
+        else:
+            pages, page_meta = _render_sheet_pages(spot_rows, "spot_p", "Spot-Check Page")
 
-    # 4. Render near-square non-bottom/ad/sign/credits scan sheet (24 clusters/page)
+    # 4. 0-Token Non-Bottom Ad / Marquee Classifier + Selective Ad-Confirmation PNGs
+    max_ev_t = max((ev["start"] / 90000.0 for ev in pgs.events), default=0.0)
+    nb_all_png = bool(getattr(args, "all_nonbot_png", False))
+    nb_cls = classify_nonbot_samples(
+        nonbot_samples,
+        canvas=(cw, ch),
+        total_dur_sec=max_ev_t,
+        use_ocr=bool(rapid_pkg and not nb_all_png),
+    )
+    suggested_strip_path = out_dir / "suggested_strip_regions.json"
+    suggested_strip_path.write_text(json.dumps(nb_cls["suggested_strip_regions"], ensure_ascii=False, indent=2), encoding="utf-8")
+    nb_cls_path = out_dir / "nonbot_classification.json"
+    nb_cls_path.write_text(json.dumps({k: v for k, v in nb_cls.items() if k != "classified_samples"} | {"samples": nb_cls["classified_samples"]}, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    # Render non-bottom confirmation PNGs ONLY for ad_candidate + uncertain samples when OCR succeeded (0 PNGs if all clean!)
+    cls_by_idx = {c["sample_idx"]: c for c in nb_cls["classified_samples"]}
+    if nb_cls["ocr_used"] and not nb_all_png:
+        render_nb = [
+            (i, nonbot_samples[i], cls_by_idx[i])
+            for i in range(len(nonbot_samples))
+            if cls_by_idx[i]["category"] in ("ad_candidate", "uncertain")
+        ]
+        nb_prefix = "nonbot_ad_confirm_p"
+    else:
+        render_nb = [(i, nonbot_samples[i], cls_by_idx[i]) for i in range(len(nonbot_samples))]
+        nb_prefix = "nonbot_scan_p"
+
     nb_pages = []
-    if nonbot_samples:
+    if render_nb:
         nb_per = 24
-        for p_idx in range(0, len(nonbot_samples), nb_per):
-            chunk = nonbot_samples[p_idx : p_idx + nb_per]
+        for p_idx in range(0, len(render_nb), nb_per):
+            chunk = render_nb[p_idx : p_idx + nb_per]
             p_num = p_idx // nb_per + 1
             sh = Image.new("RGB", (1800, 36 + 76 * len(chunk)), (18, 22, 30))
             dr = ImageDraw.Draw(sh)
-            dr.text((12, 8), f"Non-Bottom / Ad / Sign / Credits Scan Page {p_num} ({p_idx + 1}..{p_idx + len(chunk)}/{len(nonbot_samples)})", fill=(130, 225, 255), font=font_bd)
-            for ri, s in enumerate(chunk):
+            dr.text(
+                (12, 8),
+                f"Non-Bottom Ad / Uncertain Confirm Page {p_num} ({p_idx + 1}..{p_idx + len(chunk)}/{len(render_nb)}; clean FX auto-skipped={nb_cls['clean_fx_count']})",
+                fill=(130, 225, 255), font=font_bd,
+            )
+            for ri, (_, s, cinfo) in enumerate(chunk):
                 y0 = 36 + ri * 76
-                dr.rectangle([0, y0, 1800, y0 + 75], fill=(26, 31, 42) if ri % 2 == 0 else (20, 24, 34))
+                is_ad = cinfo["category"] == "ad_candidate"
+                bg = (52, 24, 26) if is_ad else ((26, 31, 42) if ri % 2 == 0 else (20, 24, 34))
+                dr.rectangle([0, y0, 1800, y0 + 75], fill=bg)
                 dr.line([0, y0, 1800, y0], fill=(48, 56, 70))
-                dr.text((10, y0 + 8), f"e{s['ev_id']}  {fmt_tc(s['start'])} -> {fmt_tc(s['end'])}", fill=(255, 220, 120), font=font_sm)
-                dr.text((10, y0 + 34), f"y={s['y_top']}..{s['y_bot']}  objs={s['n_objs']}", fill=(175, 200, 225), font=font_sm)
+                tag = "[AD]" if is_ad else ("[CHECK]" if cinfo["category"] == "uncertain" else "[FX]")
+                dr.text((10, y0 + 6), f"{tag} e{s['ev_id']}  {fmt_tc(s['start'])} -> {fmt_tc(s['end'])}", fill=(255, 130, 130) if is_ad else (255, 220, 120), font=font_sm)
+                ocr_snip = (cinfo.get("ocr_text") or "")[:36]
+                dr.text((10, y0 + 34), f"y={s['y_top']}..{s['y_bot']} {ocr_snip}", fill=(175, 200, 225), font=font_sm)
                 im_nb, _ = render_objs_rgba(s["objs"], s["pal"])
                 sc = min(1.0, 1340 / max(1, im_nb.width), 68 / max(1, im_nb.height))
                 if sc < 1.0:
@@ -1025,7 +1136,7 @@ def cmd_sheets(args: argparse.Namespace) -> None:
                 box = Image.new("RGB", (im_nb.width + 6, im_nb.height + 4), (36, 42, 54))
                 box.paste(im_nb, (3, 2), im_nb)
                 sh.paste(box, (430, y0 + (76 - box.height) // 2))
-            np_path = out_dir / f"nonbot_scan_p{p_num:02d}.png"
+            np_path = out_dir / f"{nb_prefix}{p_num:02d}.png"
             sh.save(np_path)
             nb_pages.append(str(np_path))
 
@@ -1095,6 +1206,7 @@ def cmd_sheets(args: argparse.Namespace) -> None:
 
     batches: List[dict] = []
     tsv_paths: List[str] = []
+    skip_trivial_flag = not bool(getattr(args, "no_skip_trivial", False))
     if eff_mode == "review":
         batches, tsv_paths = write_compact_tsv_batches(
             rows=audit_index,
@@ -1110,73 +1222,76 @@ def cmd_sheets(args: argparse.Namespace) -> None:
             prescan_summary=prescan_summary,
             is_path_a=True,
             page_prefix="tsv",
+            skip_trivial=skip_trivial_flag,
         )
         protocol_text = (
-            "LOW-TOKEN 100% FULL-FILM TRANSLATION REVIEW: Dispatch 1 lightweight fresh-context subagent (`Model: flash`) "
-            "per compact TSV batch (typically 3-4 batches/film). Output ONLY actual defects (`edits`/`inserts`; `terms` optional). "
-            "Then run `merge-batches` -> `proof-sheet` (inspect 1-2 original SUP bitmap PNGs to eliminate OCR false positives) "
-            "-> `clip` ONLY on disputed semantic conflicts/omissions -> `build-plan --proof-json`."
+            "ULTRA-LOW-TOKEN 100% FULL-FILM REVIEW: Dispatch 1 `flash` subagent per self-contained TSV batch (2-3 batches/film). "
+            "Subagent reads ONLY `tsv_path` (all metadata/glossary/rules are in `#` header), writes sparse `edits`/`inserts` using `row_idx`, "
+            "then run `merge-batches` -> `proof-sheet` (1-2 PNGs) -> `clip` (disputed only) -> `build-plan`."
         )
     elif eff_mode == "spot":
-        b_pages = [m["file"] for m in page_meta]
-        b_paths = [m["path"] for m in page_meta]
-        bid = "B01"
-        in_p = batches_in_dir / f"{bid}_input.json"
-        out_p_b = batches_out_dir / f"{bid}_output.json"
-        in_doc = {
-            "batch_id": bid,
-            "pages": b_pages,
-            "page_paths": b_paths,
-            "review_mode": "spot",
-            "output_path": str(out_p_b.resolve()),
-            "spot_sampled_rows_count": len(spot_rows),
-            "total_film_rows": len(audit_index),
-            "escalation_threshold": {"max_defects": 3, "max_defect_rate": 0.08},
-            "source_audio_lang": source_audio_lang,
-            "ref_origin": ref_origin,
-            "ref_lang": ref_lang,
-            "glossary": glossary_disp,
-            "review_rules": extra_review_notes,
-            "prescan_summary_counts": {
-                k: prescan_summary[k] for k in (
-                    "missing_gaps_count", "forced_overlap_count", "length_anomalies_count",
-                    "text_glitches_count", "glossary_drifts_count", "suspected_term_splits_count",
-                )
-            },
-            "rows": [_compact_audit_row(r) for r in spot_rows],
-            "output_schema": {
+        if spot_use_tsv:
+            batches, tsv_paths = write_compact_tsv_batches(
+                rows=spot_rows,
+                batches_in_dir=batches_in_dir,
+                batches_out_dir=batches_out_dir,
+                review_mode="spot",
+                lines_per_batch=max(len(spot_rows), 100),
+                source_audio_lang=source_audio_lang,
+                ref_origin=ref_origin,
+                ref_lang=ref_lang,
+                glossary_disp=glossary_disp,
+                review_rules=extra_review_notes,
+                prescan_summary=prescan_summary,
+                is_path_a=True,
+                page_prefix="spot_tsv",
+                skip_trivial=False,
+            )
+            protocol_text = (
+                "ULTRA-FAST TEXT SPOT-CHECK (0 spot PNGs!): Inspect ONLY `B01_spot.tsv` directly in main context (0 subagents). "
+                "Write `B01_output.json` (`status:'done'`) and run `merge-batches`. >=3 serious defects (or >=8% rate) triggers `SPOT_ESCALATE_TO_REVIEW` (exit 2)."
+            )
+        else:
+            b_pages = [m["file"] for m in page_meta]
+            b_paths = [m["path"] for m in page_meta]
+            bid = "B01"
+            in_p = batches_in_dir / f"{bid}_input.json"
+            out_p_b = batches_out_dir / f"{bid}_output.json"
+            in_doc = {
                 "batch_id": bid,
                 "pages": b_pages,
-                "status": "done",
-                "edits": [
-                    {"ref_id": 123, "sup_event_id": 456, "start_sec": "00:12:34.500", "zh": "修改后中文", "en": "Original English.", "verify_kind": "typo|term|polish|mistranslation|disputed", "note": "原因简述"}
-                ],
+                "page_paths": b_paths,
+                "review_mode": "spot",
+                "output_path": str(out_p_b.resolve()),
+                "spot_sampled_rows_count": len(spot_rows),
+                "total_film_rows": len(audit_index),
+                "escalation_threshold": {"max_defects": 3, "max_defect_rate": 0.08},
+                "source_audio_lang": source_audio_lang,
+                "ref_origin": ref_origin,
+                "ref_lang": ref_lang,
+                "glossary": glossary_disp,
+                "review_rules": extra_review_notes,
+            }
+            in_p.write_text(json.dumps(in_doc, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+            batches.append({
+                "batch_id": bid,
+                "pages": b_pages,
+                "page_paths": b_paths,
+                "input_json": str(in_p.resolve()),
+                "output_json": str(out_p_b.resolve()),
+                "rows_count": len(spot_rows),
+                "t_start": page_meta[0]["t_start"] if page_meta else "00:00:00.000",
+                "t_end": page_meta[-1]["t_end"] if page_meta else "00:00:00.000",
+                "status": "pending",
+                "edits": [],
                 "inserts": [],
                 "terms": [],
                 "notes": "",
-            },
-        }
-        in_p.write_text(json.dumps(in_doc, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
-        batches.append({
-            "batch_id": bid,
-            "pages": b_pages,
-            "page_paths": b_paths,
-            "input_json": str(in_p.resolve()),
-            "output_json": str(out_p_b.resolve()),
-            "rows_count": len(spot_rows),
-            "t_start": page_meta[0]["t_start"] if page_meta else "00:00:00.000",
-            "t_end": page_meta[-1]["t_end"] if page_meta else "00:00:00.000",
-            "status": "pending",
-            "edits": [],
-            "inserts": [],
-            "terms": [],
-            "notes": "",
-        })
-        protocol_text = (
-            "FAST STRATIFIED SPOT-CHECK: Inspect ONLY the 1-2 `spot_p*.png` sheets directly in main context (0 subagents). "
-            "Write `B01_output.json` (`status: 'done'`) and run `merge-batches`. If >=3 serious translation defects (or >=8% defect rate) "
-            "appear in the spot sample, `merge-batches` automatically triggers `SPOT_ESCALATE_TO_REVIEW` (exit 2) to upgrade to full `review` mode."
-        )
+            })
+            protocol_text = (
+                "FAST STRATIFIED VISUAL SPOT-CHECK: Inspect ONLY the 1-2 `spot_p*.png` sheets directly in main context (0 subagents). "
+                "Write `B01_output.json` (`status: 'done'`) and run `merge-batches`. >=3 serious defects (or >=8% rate) triggers `SPOT_ESCALATE_TO_REVIEW` (exit 2)."
+            )
     elif eff_mode == "full-vision":
         rows_by_page: Dict[str, List[dict]] = {}
         for r_it in audit_index:
@@ -1256,6 +1371,11 @@ def cmd_sheets(args: argparse.Namespace) -> None:
             "then proceed directly to `pgs_patch.py build` with zero-edit palette/retypeset/strip plan."
         )
 
+    prescan_path = out_dir / "prescan_summary.json"
+    prescan_path.write_text(json.dumps(prescan_summary, ensure_ascii=False, indent=2), encoding="utf-8")
+    # Re-write audit_index.json after spot subset OCR & autofix flags were populated
+    index_path.write_text(json.dumps(audit_index, ensure_ascii=False, indent=2), encoding="utf-8")
+
     batches_path = out_dir / "review_batches.json"
     batches_doc = {
         "sup": str(Path(args.sup).resolve()),
@@ -1263,18 +1383,23 @@ def cmd_sheets(args: argparse.Namespace) -> None:
         "forced_ref": str(Path(args.forced_ref).resolve()) if getattr(args, "forced_ref", None) else None,
         "secondary_ref": str(Path(args.secondary_ref).resolve()) if getattr(args, "secondary_ref", None) else None,
         "review_mode": eff_mode,
+        "spot_format": ("tsv" if spot_use_tsv else "png") if eff_mode == "spot" else None,
         "ocr_performed": bool(ocr_map),
         "ocr_backend": rapid_pkg if ocr_map else None,
         "source_audio_lang": source_audio_lang,
         "ref_origin": ref_origin,
         "audit_index": str(index_path.resolve()),
         "prescan_summary": str(prescan_path.resolve()),
+        "autofix_edits": str(autofix_path.resolve()) if autofix_path else None,
+        "autofix_edits_count": len(autofix_edits),
+        "skipped_trivial_rows_count": prescan_summary.get("skipped_trivial_rows_count", 0),
+        "suggested_strip_regions": str(suggested_strip_path.resolve()),
         "calibrated_dialogue_box": cal_box,
         "glossary_path": str(Path(args.glossary).resolve()) if args.glossary else None,
         "glossary": glossary_disp,
         "cross_batch_watch_terms_count": len(global_watch),
         "cross_batch_watch_terms": global_watch,
-        "total_pages": len(page_meta) if eff_mode in ("full-vision", "spot") else len(batches),
+        "total_pages": len(page_meta) if (eff_mode == "full-vision" or (eff_mode == "spot" and not spot_use_tsv)) else len(batches),
         "spot_sampled_rows_count": len(spot_rows) if eff_mode == "spot" else None,
         "escalation_threshold": {"max_defects": 3, "max_defect_rate": 0.08} if eff_mode == "spot" else None,
         "per_page": per_page,
@@ -1370,15 +1495,22 @@ def cmd_sheets(args: argparse.Namespace) -> None:
         "top_lyric_covered_count": top_lyric_covered_count,
         "missing_in_sup": missing_ref,
         "nonbot_clusters": len(nonbot_samples),
+        "nonbot_ad_summary": {
+            "ocr_used": nb_cls["ocr_used"],
+            "ad_candidates_count": nb_cls["ad_candidates_count"],
+            "uncertain_count": nb_cls["uncertain_count"],
+            "clean_fx_count": nb_cls["clean_fx_count"],
+            "suggested_strip_regions_count": len(nb_cls["suggested_strip_regions"]),
+        },
         "flattened_mixed_count": len(flat_mixed),
         "flattened_mixed_sample": flat_mixed[:10],
         "calibrated_dialogue_box": cal_box,
         "font_diagnostics": font_diag,
         "prescan_counts": {
-            k: prescan_summary[k] for k in (
+            k: prescan_summary.get(k, 0) for k in (
                 "missing_gaps_count", "forced_overlap_count", "length_anomalies_count",
                 "text_glitches_count", "low_ocr_rows_count", "glossary_drifts_count",
-                "suspected_term_splits_count",
+                "suspected_term_splits_count", "autofix_edits_count", "skipped_trivial_rows_count",
             )
         },
         "bottom_geometry": {
@@ -1395,6 +1527,9 @@ def cmd_sheets(args: argparse.Namespace) -> None:
             "audit_summary": str((out_dir / "audit_summary.json").resolve()),
             "audit_index": str(index_path.resolve()),
             "prescan_summary": str(prescan_path.resolve()),
+            "autofix_edits": str(autofix_path.resolve()) if autofix_path else None,
+            "suggested_strip_regions": str(suggested_strip_path.resolve()),
+            "nonbot_classification": str(nb_cls_path.resolve()),
             "review_batches": str(batches_path.resolve()),
             "font_specimen": str(font_specimen_path.resolve()) if font_specimen_path else None,
             "batches_in_dir": str(batches_in_dir.resolve()),
@@ -1414,7 +1549,10 @@ def cmd_sheets(args: argparse.Namespace) -> None:
     stats_path = out_dir / "audit_summary.json"
     stats_path.write_text(json.dumps(stats, ensure_ascii=False, indent=2), encoding="utf-8")
     if args.json:
-        compact = {k: v for k, v in stats.items() if k not in ("audit_pages", "missing_in_sup", "forced_events_sample", "colored_bottom_samples")}
+        compact = {
+            k: v for k, v in stats.items()
+            if k not in ("audit_pages", "nonbot_pages", "missing_in_sup", "forced_events_sample", "colored_bottom_samples", "drift_buckets_5min", "cross_batch_watch_terms_top")
+        }
         emit_agent_json(compact)
         return
     print(f"Audit complete [mode={eff_mode}] -> {out_dir}")
@@ -1679,12 +1817,12 @@ def cmd_proof_sheet(args: argparse.Namespace) -> None:
     idx_out = out_dir / "proof_index.json"
     idx_out.write_text(json.dumps(proof_index, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    # Write a ready-to-edit proof_decisions template so Agent drops OCR false positives with zero glue code
-    tmpl_out = out_dir / "proof_decisions_template.json"
-    tmpl_out.write_text(json.dumps({
-        "note": "Inspect proof_p*.png. Keep genuine edits or set action='drop_edit' for OCR false positives, then pass --proof-json to build-plan.",
-        "verified": [
-            {
+    # Write a ready-to-edit proof_decisions template covering EDIT, INSERT, and LOW_OCR items (zero glue code!)
+    tmpl_verified: List[dict] = []
+    for it in proof_items:
+        cat = it["category"]
+        if cat == "EDIT":
+            tmpl_verified.append({
                 "kind": "edit",
                 "index": it["index"],
                 "sup_event_id": it["sup_event_id"],
@@ -1692,9 +1830,37 @@ def cmd_proof_sheet(args: argparse.Namespace) -> None:
                 "zh": it["proposed_zh"],
                 "en": it["proposed_en"],
                 "note": it["note"],
-            }
-            for it in proof_items if it["category"] == "EDIT"
-        ],
+            })
+        elif cat == "INSERT":
+            tmpl_verified.append({
+                "kind": "insert",
+                "index": it["index"],
+                "ref_id": it["ref_id"],
+                "action": "keep_edit",
+                "zh": it["proposed_zh"],
+                "en": it["proposed_en"],
+                "note": it["note"],
+            })
+        elif cat == "LOW_OCR":
+            tmpl_verified.append({
+                "kind": "low_ocr",
+                "sup_event_id": it["sup_event_id"],
+                "ref_id": it["ref_id"],
+                "start_sec": it["tc"],
+                "action": "no_change",
+                "zh": "",
+                "en": it["ref_text"],
+                "verify_kind": "typo",
+                "note": "Change action to 'add_edit' and fill zh if real bitmap shows a defect",
+            })
+    tmpl_out = out_dir / "proof_decisions_template.json"
+    tmpl_out.write_text(json.dumps({
+        "note": (
+            "Inspect proof_p*.png. For EDIT/INSERT: keep_edit | revise_edit | drop_edit (OCR false positive). "
+            "For LOW_OCR: leave action='no_change' or set action='add_edit' + zh/en to inject a newly spotted defect, "
+            "then pass --proof-json to build-plan."
+        ),
+        "verified": tmpl_verified,
     }, ensure_ascii=False, indent=2), encoding="utf-8")
 
     payload = {
@@ -1808,8 +1974,10 @@ def cmd_merge_batches(args: argparse.Namespace) -> None:
     if unknown_pages and not args.json:
         print(f"[WARNING] Unknown pages not in manifest: {unknown_pages}", file=sys.stderr)
 
-    # Identify forced_overlap rows from audit_index.json (Path A) OR text_audit_index.json (Path B)
-    # so edits on non-primary-language lines ALWAYS require audio verification!
+    # Load ground-truth index (Path A audit_index.json OR Path B text_audit_index.json) for:
+    #   1) Auto-resolving bare `row_idx` edits from 4-column compact TSVs (sup_event_id/line_num/ref_id/start_sec/en)
+    #   2) Enforcing mandatory audio verification on `forced_overlap` rows
+    #   3) 0-token full-film glossary & canonical-term audit
     forced_ev_ids: set = set()
     forced_ref_ids: set = set()
     forced_line_nums: set = set()
@@ -1820,9 +1988,14 @@ def cmd_merge_batches(args: argparse.Namespace) -> None:
         str(manifest_p.parent / "text_audit_index.json"),
     ]
     idx_path = next((Path(p) for p in idx_cands if p and Path(p).is_file()), None)
+    full_text_rows = None
+    row_by_idx: Dict[int, dict] = {}
     if idx_path is not None:
         try:
-            for r_idx in json.loads(idx_path.read_text(encoding="utf-8-sig")):
+            full_text_rows = json.loads(idx_path.read_text(encoding="utf-8-sig"))
+            for r_idx in full_text_rows:
+                if r_idx.get("row_idx") is not None:
+                    row_by_idx[int(r_idx["row_idx"])] = r_idx
                 if r_idx.get("forced_overlap"):
                     if r_idx.get("sup_event_id") is not None:
                         forced_ev_ids.add(int(r_idx["sup_event_id"]))
@@ -1830,6 +2003,48 @@ def cmd_merge_batches(args: argparse.Namespace) -> None:
                         forced_ref_ids.add(int(r_idx["ref_id"]))
                     if r_idx.get("line_num") is not None:
                         forced_line_nums.add(int(r_idx["line_num"]))
+        except Exception:
+            full_text_rows = None
+
+    # Enrich edits emitted with bare `row_idx` (from ultra-compact 4-col TSV) using ground-truth index
+    for ed in merged_edits:
+        if ed.get("row_idx") is not None and int(ed["row_idx"]) in row_by_idx:
+            rr = row_by_idx[int(ed["row_idx"])]
+            if ed.get("sup_event_id") is None and rr.get("sup_event_id") is not None:
+                ed["sup_event_id"] = rr["sup_event_id"]
+            if ed.get("line_num") is None and rr.get("line_num") is not None:
+                ed["line_num"] = rr["line_num"]
+            if ed.get("ref_id") is None and rr.get("ref_id") is not None:
+                ed["ref_id"] = rr["ref_id"]
+            if ed.get("start_sec") is None:
+                ed["start_sec"] = rr.get("sup_start") if rr.get("sup_start") is not None else (rr.get("start_sec") if rr.get("start_sec") is not None else rr.get("ref_start"))
+            if not str(ed.get("en") or "").strip():
+                orig_en = rr.get("ocr_en") or rr.get("ref_text") or ""
+                if orig_en:
+                    ed["en"] = orig_en
+
+    # Auto-merge 0-token deterministic autofixes (e.g. missing Latin diacritics, stray HTML tags) unless batch already edited that row
+    autofix_merged_count = 0
+    af_cand = manifest.get("autofix_edits") or str(manifest_p.parent / "autofix_edits.json")
+    if af_cand and Path(af_cand).is_file():
+        try:
+            af_list = json.loads(Path(af_cand).read_text(encoding="utf-8-sig"))
+            existing_ridxs = {int(e["row_idx"]) for e in merged_edits if e.get("row_idx") is not None}
+            existing_evs = {int(e["sup_event_id"]) for e in merged_edits if e.get("sup_event_id") is not None}
+            existing_lines = {int(e["line_num"]) for e in merged_edits if e.get("line_num") is not None}
+            existing_refs = {int(e["ref_id"]) for e in merged_edits if e.get("ref_id") is not None}
+            for af in af_list:
+                if not isinstance(af, dict):
+                    continue
+                if (
+                    (af.get("row_idx") is not None and int(af["row_idx"]) in existing_ridxs)
+                    or (af.get("sup_event_id") is not None and int(af["sup_event_id"]) in existing_evs)
+                    or (af.get("line_num") is not None and int(af["line_num"]) in existing_lines)
+                    or (af.get("ref_id") is not None and int(af["ref_id"]) in existing_refs)
+                ):
+                    continue
+                merged_edits.append(dict(af))
+                autofix_merged_count += 1
         except Exception:
             pass
 
@@ -1892,13 +2107,6 @@ def cmd_merge_batches(args: argparse.Namespace) -> None:
     if args.resolved_terms:
         resolved_terms_doc = json.loads(Path(args.resolved_terms).read_text(encoding="utf-8-sig"))
 
-    full_text_rows = None
-    if idx_path is not None:
-        try:
-            full_text_rows = json.loads(idx_path.read_text(encoding="utf-8-sig"))
-        except Exception:
-            full_text_rows = None
-
     term_audit = analyze_term_consistency(
         batch_records,
         expected_watch_by_batch=expected_watch_by_batch,
@@ -1908,9 +2116,10 @@ def cmd_merge_batches(args: argparse.Namespace) -> None:
         text_index_rows=full_text_rows if manifest.get("text_audit_index") else None,
     )
 
-    # In low-token `review` / `spot` modes, Python automatically extracts canonical_terms & checks glossary drift at 0 tokens
+    # In low-token `review` / `spot` modes, Python automatically extracts canonical_terms & checks 100% full-film glossary drift at 0 tokens
     ft_canonical: Dict[str, str] = {}
     ft_glossary_drifts: List[dict] = []
+    unresolved_ft_gloss: List[dict] = []
     if review_mode in ("review", "spot") and full_text_rows:
         ft_canonical, ft_glossary_drifts = extract_fulltext_canonical_terms(
             full_text_rows,
@@ -1918,6 +2127,8 @@ def cmd_merge_batches(args: argparse.Namespace) -> None:
             watch_terms=manifest.get("cross_batch_watch_terms") or [],
             merged_edits=merged_edits,
         )
+        waived_nks = {normalize_term_key(k) for k in (resolved_terms_doc or {}).keys()} if isinstance(resolved_terms_doc, dict) else set()
+        unresolved_ft_gloss = [g for g in ft_glossary_drifts if g.get("norm_key") not in waived_nks]
         merged_canon = dict(ft_canonical)
         merged_canon.update(term_audit.get("canonical_terms") or {})
         term_audit["canonical_terms"] = merged_canon
@@ -1930,9 +2141,14 @@ def cmd_merge_batches(args: argparse.Namespace) -> None:
     terms_p = Path(args.terms_out) if args.terms_out else out_p.with_name("term_conflicts.json")
     terms_p.write_text(json.dumps(term_audit, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    # Enforce cross-batch terminology consistency gate
-    # In `review`/`spot` sparse-output modes, subagents are NOT required to echo unchanged `terms`
-    has_conflicts = (term_audit["term_conflicts_count"] > 0 or term_audit["glossary_mismatches_count"] > 0)
+    # Enforce cross-batch & 0-token full-film glossary consistency gate
+    # In `review` mode, unresolved 0-token fulltext glossary drifts ALSO hard-block (100% deterministic protection!)
+    ft_gloss_block = (review_mode == "review" and len(unresolved_ft_gloss) > 0)
+    has_conflicts = (
+        term_audit["term_conflicts_count"] > 0
+        or term_audit["glossary_mismatches_count"] > 0
+        or ft_gloss_block
+    )
     has_missing_reports = (term_audit["missing_term_batches_count"] > 0) and (review_mode not in ("review", "spot"))
 
     if has_missing_reports and not args.no_strict_terms:
@@ -1956,18 +2172,21 @@ def cmd_merge_batches(args: argparse.Namespace) -> None:
             args.json,
             error_code="TERM_CONFLICTS_UNRESOLVED",
             message=(
-                f"Detected {term_audit['term_conflicts_count']} cross-batch terminology split(s) and "
-                f"{term_audit['glossary_mismatches_count']} glossary mismatch(es)."
+                f"Detected {term_audit['term_conflicts_count']} cross-batch terminology split(s), "
+                f"{term_audit['glossary_mismatches_count']} reported glossary mismatch(es), and "
+                f"{len(unresolved_ft_gloss)} full-film 0-token glossary drift(s)."
             ),
             details={
                 "term_conflicts_count": term_audit["term_conflicts_count"],
                 "glossary_mismatches_count": term_audit["glossary_mismatches_count"],
+                "fulltext_glossary_drifts_count": len(unresolved_ft_gloss),
                 "term_conflicts": term_audit["term_conflicts"],
                 "glossary_mismatches": term_audit["glossary_mismatches"],
+                "fulltext_glossary_drifts": unresolved_ft_gloss[:20],
                 "term_conflicts_json": str(terms_p.resolve()),
             },
             next_actions=[
-                "Inspect `term_conflicts.json` and unify split proper-noun translations by adding normalizing `edits` to the conflicting batch(es).",
+                "Inspect `term_conflicts.json` and unify split/drifted translations by adding normalizing `edits` to the conflicting batch(es).",
                 "For intentional polysemy / character-specific variants, document waivers in `resolved_terms.json` and re-run with `--resolved-terms`.",
             ],
             exit_code=EXIT_BLOCKED,
@@ -2014,6 +2233,7 @@ def cmd_merge_batches(args: argparse.Namespace) -> None:
         },
         "edits": merged_edits,
         "inserts": merged_inserts,
+        "autofix_edits_merged_count": autofix_merged_count,
         "audio_verification_required_count": len(disputed_items),
         "audio_tier_summary": {
             "deterministic_edits_skipped_audio": det_edit_cnt,
@@ -2163,13 +2383,15 @@ def _extract_single_clip(
     full_frame: bool,
     tag_prefix: str = "",
     meta: Optional[dict] = None,
+    export_pngs: bool = True,
 ) -> Tuple[dict, List[str]]:
-    """Extract a single audio clip using dynamic event-span window [t_start - lead, t_end + tail]
-    (falling back to [t_start - pad, t_start + pad] if t_end is unavailable) while capturing all stderr cleanly.
+    """Extract a single compact mono speech-band MP3 clip (16kHz / 48k) using tight event-span window
+    [t_start - lead, t_end + tail] (or [t_start - pad, t_start + pad] if t_end unknown) with 0-cost
+    ffmpeg `volumedetect` silence screening for suspected missing lines (`inserts`).
     """
     if t_end is not None and t_end > t_start:
         t0 = max(0.0, t_start - lead)
-        dur = min(max_dur, max(pad * 2.0, (t_end + tail) - t0))
+        dur = min(max_dur, max(2.5, (t_end + tail) - t0))
     else:
         t0 = max(0.0, t_start - pad)
         dur = pad * 2.0
@@ -2177,20 +2399,33 @@ def _extract_single_clip(
     mp3_path = out_dir / f"{tag}.mp3"
     proc = subprocess.run(
         [
-            ffmpeg_bin, "-v", "error", "-y",
+            ffmpeg_bin, "-v", "info", "-y",
             "-ss", f"{t0:.3f}", "-t", f"{dur:.3f}",
             "-i", str(video),
-            "-map", f"0:a:{audio_index}", "-ac", "2", "-b:a", "192k",
+            "-map", f"0:a:{audio_index}",
+            "-af", "highpass=f=120,volumedetect",
+            "-ac", "1", "-ar", "16000", "-b:a", "48k",
             str(mp3_path),
         ],
         capture_output=True, text=True, encoding="utf-8", errors="replace",
     )
     if proc.returncode != 0:
-        raise RuntimeError(f"ffmpeg clip failed at {fmt_tc(t_start)} (rc={proc.returncode}): {proc.stderr.strip()[:400]}")
-    stderr_lines = [l.strip() for l in proc.stderr.splitlines() if l.strip()]
+        raise RuntimeError(f"ffmpeg clip failed at {fmt_tc(t_start)} (rc={proc.returncode}): {proc.stderr.strip()[-400:]}")
+
+    max_vol_db = None
+    m_vol = re.search(r"max_volume:\s*([\-0-9.]+)\s*dB", proc.stderr)
+    if m_vol:
+        try:
+            max_vol_db = float(m_vol.group(1))
+        except Exception:
+            max_vol_db = None
+    stderr_lines = [
+        l.strip() for l in proc.stderr.splitlines()
+        if l.strip() and ("error" in l.lower() or "warning" in l.lower())
+    ]
 
     png_paths: List[str] = []
-    if pgs is not None:
+    if export_pngs and pgs is not None:
         win_lo = t0 - 0.5
         win_hi = t0 + dur + 0.5
         hits = [ev for ev in pgs.events if win_lo <= ev["start"] / 90000.0 <= win_hi]
@@ -2201,6 +2436,7 @@ def _extract_single_clip(
             p_png = out_dir / f"{tag}_e{ev['id']}.png"
             bg.save(p_png)
             png_paths.append(str(p_png.resolve()))
+    is_silent = (max_vol_db is not None and max_vol_db < -42.0)
     rec = {
         "tag": tag,
         "time_sec": round(t_start, 3),
@@ -2208,12 +2444,16 @@ def _extract_single_clip(
         "tc": fmt_tc(t_start),
         "clip_range": f"{fmt_tc(t0)}..{fmt_tc(t0 + dur)}",
         "duration_sec": round(dur, 2),
+        "peak_dbfs": max_vol_db,
+        "speech_detected": not is_silent,
         "mp3_path": str(mp3_path.resolve()),
         "mp3_uri": mp3_path.resolve().as_uri(),
         "png_paths": png_paths,
         "audio_status": "pending_verification",
         "heard_verbatim": "",
     }
+    if is_silent and meta and str(meta.get("kind", "")).lower() == "insert":
+        rec["silence_warning"] = "LIKELY_SILENT_REF_HALLUCINATION"
     if meta:
         rec["meta"] = meta
     return rec, stderr_lines
@@ -2285,13 +2525,15 @@ def cmd_clip(args: argparse.Namespace) -> None:
     results_map: Dict[int, dict] = {}
     stderr_counter: Counter = Counter()
 
+    want_pngs = bool(getattr(args, "with_pngs", False)) or (not bool(args.from_json))
+
     def _run_one(job: Tuple[int, float, Optional[float], str, dict]) -> Tuple[int, dict, List[str]]:
         oidx, ts, te, pref, meta = job
         rec, errs = _extract_single_clip(
             ffmpeg_bin, video_p, pgs, out_dir,
-            ts, te, args.pad, getattr(args, "lead", 1.5), getattr(args, "tail", 1.5),
+            ts, te, args.pad, getattr(args, "lead", 0.8), getattr(args, "tail", 0.8),
             getattr(args, "max_dur", 12.0), audio_idx, args.full_frame,
-            tag_prefix=pref, meta=meta,
+            tag_prefix=pref, meta=meta, export_pngs=want_pngs,
         )
         return oidx, rec, errs
 
@@ -2446,10 +2688,11 @@ def cmd_build_plan(args: argparse.Namespace) -> None:
     merged_p = Path(args.merged)
     mf = json.loads(merged_p.read_text(encoding="utf-8-sig"))
 
-    # Optional visual bitmap proof decisions (drops OCR false positives / revises edits before audio merge)
+    # Optional visual bitmap proof decisions (drops OCR false positives, revises edits, or injects LOW_OCR `add_edit`)
     proof_by_edit_idx: Dict[int, dict] = {}
     proof_by_ins_idx: Dict[int, dict] = {}
     proof_by_ev: Dict[int, dict] = {}
+    proof_added_edits: List[dict] = []
     if getattr(args, "proof_json", None):
         p_doc = json.loads(Path(args.proof_json).read_text(encoding="utf-8-sig"))
         p_rows = p_doc.get("verified", []) if isinstance(p_doc, dict) else (p_doc if isinstance(p_doc, list) else [])
@@ -2457,12 +2700,27 @@ def cmd_build_plan(args: argparse.Namespace) -> None:
             if not isinstance(r, dict):
                 continue
             kind = str(r.get("kind", "edit")).strip().lower()
+            pact = str(r.get("action", "keep_edit")).strip().lower()
+            if pact == "no_change":
+                continue
+            if pact == "add_edit" and str(r.get("zh") or "").strip():
+                proof_added_edits.append({
+                    "sup_event_id": r.get("sup_event_id"),
+                    "ref_id": r.get("ref_id"),
+                    "start_sec": r.get("start_sec"),
+                    "zh": str(r["zh"]),
+                    "en": str(r.get("en") or ""),
+                    "verify_kind": str(r.get("verify_kind") or "typo"),
+                    "source_batch": "__PROOF_SHEET__",
+                    "note": str(r.get("note") or "Added after visual proof-sheet bitmap check"),
+                })
+                continue
             if r.get("index") is not None:
                 if kind == "insert":
                     proof_by_ins_idx[int(r["index"])] = r
                 else:
                     proof_by_edit_idx[int(r["index"])] = r
-            if r.get("sup_event_id") is not None and kind != "insert":
+            if r.get("sup_event_id") is not None and kind not in ("insert", "low_ocr"):
                 proof_by_ev[int(r["sup_event_id"])] = r
 
     audio_files: List[Path] = [Path(p) for p in (args.audio_inputs or [])]
@@ -2572,6 +2830,13 @@ def cmd_build_plan(args: argparse.Namespace) -> None:
                 ed2["note"] = v["note"]
         final_edits.append(ed2)
 
+    # Append any newly spotted edits discovered while inspecting LOW_OCR / SANITY bitmaps in proof-sheet
+    if proof_added_edits:
+        existing_ev_final = {int(e["sup_event_id"]) for e in final_edits if e.get("sup_event_id") is not None}
+        for pa in proof_added_edits:
+            if pa.get("sup_event_id") is None or int(pa["sup_event_id"]) not in existing_ev_final:
+                final_edits.append(pa)
+
     final_inserts: List[dict] = []
     dropped_inserts: List[dict] = []
     for idx, ins in enumerate(mf.get("inserts", [])):
@@ -2579,7 +2844,7 @@ def cmd_build_plan(args: argparse.Namespace) -> None:
         pv = proof_by_ins_idx.get(idx)
         if pv is not None:
             pact = str(pv.get("action", "keep_edit")).strip().lower()
-            if pact == "drop_edit":
+            if pact in ("drop_edit", "drop_insert"):
                 dropped_inserts.append({"index": idx, "start_sec": ins2.get("start_sec"), "reason": "proof_sheet_drop", "note": pv.get("note", "")})
                 continue
             if str(pv.get("zh") or "").strip():
@@ -3276,7 +3541,8 @@ def main() -> None:
 
     p1 = sub.add_parser("probe", help="Inspect video/audio/subtitle streams")
     p1.add_argument("target", help="Video file or directory")
-    p1.add_argument("--out-json", help="Optional JSON output path")
+    p1.add_argument("--out-json", help="Optional JSON output path (always saves 100% of streams)")
+    p1.add_argument("--full-streams", action="store_true", help="Do not compact stdout JSON on >12-stream Remux containers")
     p1.add_argument("--json", action="store_true", help="Emit machine-readable JSON to stdout")
     p1.set_defaults(func=cmd_probe)
 
@@ -3307,13 +3573,17 @@ def main() -> None:
     p2.add_argument("--json", action="store_true", help="Emit machine-readable JSON to stdout")
     p2.set_defaults(func=cmd_extract_ref)
 
-    p3 = sub.add_parser("sheets", help="Export low-token audit batches (review=0-token RapidOCR+TSV, spot=1-2 stratified PNGs, full-vision, style-only)")
+    p3 = sub.add_parser("sheets", help="Export ultra-low-token audit batches (review=0-token RapidOCR+TSV, spot=40-row fast TSV or 1-2 PNGs, full-vision, style-only)")
     p3.add_argument("sup", help="Source .sup file")
     p3.add_argument("--out-dir", required=True, help="Output directory for audit_index.json, prescan_summary.json & review_batches.json")
-    p3.add_argument("--review-mode", choices=["review", "spot", "full-vision", "style-only"], default="review", help="Audit mode: review (default: 0-token RapidOCR + compact TSV), spot (1-2 stratified PNGs), full-vision (legacy all PNGs), style-only")
-    p3.add_argument("--batch-lines", type=int, default=350, help="Lines per compact TSV batch in `review` mode (default 350 -> ~3-4 batches/film)")
-    p3.add_argument("--spot-samples", type=int, default=40, help="Target stratified sample lines in `spot` mode (default 40 -> 1-2 PNGs)")
-    p3.add_argument("--spot-ocr", action="store_true", help="Also run local RapidOCR pre-scan during `spot` mode")
+    p3.add_argument("--review-mode", choices=["review", "spot", "full-vision", "style-only"], default="review", help="Audit mode: review (default: 0-token RapidOCR + compact TSV), spot (fast 40-row TSV or --spot-vision PNGs), full-vision, style-only")
+    p3.add_argument("--batch-lines", type=int, default=500, help="Lines per compact TSV batch in `review` mode (default 500 -> ~2-3 batches/film)")
+    p3.add_argument("--spot-samples", type=int, default=40, help="Target stratified sample lines in `spot` mode (default 40)")
+    p3.add_argument("--spot-ocr", action="store_true", help="Run full-film RapidOCR pre-scan during `spot` mode")
+    p3.add_argument("--spot-vision", action="store_true", help="Force 1-2 PNG sheets (`spot_p*.png`) instead of fast 40-row TSV in `spot` mode")
+    p3.add_argument("--all-nonbot-png", action="store_true", help="Render ALL non-bottom clusters as PNGs instead of 0-token ad-filtered confirmation PNGs")
+    p3.add_argument("--no-skip-trivial", action="store_true", help="Keep uncontested 1-2 word trivial interjections (Yes/No/Okay) in review TSV")
+    p3.add_argument("--no-autofix", action="store_true", help="Disable 0-token deterministic auto-fixes (missing diacritics, stray HTML tags)")
     p3.add_argument("--ref", help="Optional reference .srt/.ass path")
     p3.add_argument("--sdh", help="Optional SDH .srt path for speaker context")
     p3.add_argument("--forced-ref", help="Optional Forced .srt/.ass path to tag non-primary-language dialogue rows")
@@ -3368,10 +3638,11 @@ def main() -> None:
     p4.add_argument("--times", help="Comma-separated timestamps for batch extraction")
     p4.add_argument("--from-json", help="Batch-extract clips from disputed_clips.json, merged_findings.json, or plan.json")
     p4.add_argument("--out-dir", required=True, help="Output directory")
-    p4.add_argument("--pad", type=float, default=2.5, help="Fallback half-window seconds when event end is unknown (default 2.5)")
-    p4.add_argument("--lead", type=float, default=1.5, help="Lead-in seconds before event start (default 1.5)")
-    p4.add_argument("--tail", type=float, default=1.5, help="Tail-out seconds after event end (default 1.5)")
+    p4.add_argument("--pad", type=float, default=2.0, help="Fallback half-window seconds when event end is unknown (default 2.0)")
+    p4.add_argument("--lead", type=float, default=0.8, help="Lead-in seconds before event start (default 0.8)")
+    p4.add_argument("--tail", type=float, default=0.8, help="Tail-out seconds after event end (default 0.8)")
     p4.add_argument("--max-dur", type=float, default=12.0, help="Max dynamic clip duration seconds (default 12.0)")
+    p4.add_argument("--with-pngs", action="store_true", help="Also export per-clip decoded SUP PNGs in --from-json mode (default off to avoid redundant vision tokens after proof-sheet)")
     p4.add_argument("--audio-index", default="auto", help="0-based audio stream index or 'auto' (default 'auto' picks original track)")
     p4.add_argument("--audio-lang", help="Optional preferred audio language code (e.g. jpn, kor, eng, chi)")
     p4.add_argument("--workers", type=int, default=4, help="Parallel ffmpeg workers for batch clip extraction (default 4)")

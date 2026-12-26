@@ -255,11 +255,13 @@ def cmd_check(args: argparse.Namespace) -> None:
     else:
         clusters_use = clusters
 
-    # 2. Temporal scene-cut audit + True-PTS spatial composite frames (parallelized across clusters)
+    # 2. Phase 1: Fast 0-token temporal/geometry audit across 100% of clusters (no high-res frame grabs yet)
+    render_mode = str(getattr(args, "render_mode", "flagged") or "flagged").strip().lower()
+    ok_samples_cap = max(0, int(getattr(args, "ok_samples", 6)))
     render_w, render_h = args.frame_w, int(round(args.frame_w * ch / cw))
     sx, sy = render_w / cw, render_h / ch
 
-    def _audit_cluster(c: dict) -> dict:
+    def _audit_cluster_meta(c: dict) -> dict:
         cid = c["cluster_id"]
         evs = c["events"]
         st, en = c["start"], c["end"]
@@ -292,26 +294,98 @@ def cmd_check(args: argparse.Namespace) -> None:
         s_txt = "lyric-bar" if (is_top_bar and near_s is None) else (f"{near_s['cut_minus_sup_ms']:+.0f}ms (d={near_s['diff']})" if near_s else "mid-shot")
         e_txt = "lyric-bar" if (is_top_bar and near_e is None) else (f"{near_e['cut_minus_sup_ms']:+.0f}ms (d={near_e['diff']})" if near_e else "mid-shot")
 
+        return {
+            "cid": cid,
+            "cluster": c,
+            "is_top_bar": is_top_bar,
+            "s_txt": s_txt,
+            "e_txt": e_txt,
+            "flags": flags,
+            "report": {
+                "cluster_id": cid,
+                "category": category,
+                "start_ev_id": c["start_ev_id"], "end_ev_id": c["end_ev_id"],
+                "n_events": len(evs),
+                "start_sec": round(st, 3), "end_sec": round(en, 3),
+                "start_tc": fmt_tc(st), "end_tc": fmt_tc(en),
+                "bbox_union": bbox_u,
+                "nearest_start_cut": near_s, "nearest_end_cut": near_e,
+                "flags": flags,
+            },
+        }
+
+    workers = max(1, min(int(getattr(args, "workers", 4)), max(1, len(clusters_use))))
+    audited_by_cid: Dict[int, dict] = {}
+    if workers == 1 or len(clusters_use) <= 1:
+        for c in clusters_use:
+            r_c = _audit_cluster_meta(c)
+            audited_by_cid[r_c["cid"]] = r_c
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            futs = [ex.submit(_audit_cluster_meta, c) for c in clusters_use]
+            for fut in as_completed(futs):
+                r_c = fut.result()
+                audited_by_cid[r_c["cid"]] = r_c
+
+    # Select which clusters actually render high-res align/edge PNGs:
+    # - `all`: every cluster
+    # - `flagged` (default): ALL flagged clusters + up to `ok_samples_cap` distributed OK sanity clusters
+    ordered_meta = [audited_by_cid[c["cluster_id"]] for c in clusters_use]
+    if render_mode == "all":
+        render_align_cids = {m["cid"] for m in ordered_meta}
+        render_edge_cids = {
+            m["cid"] for m in ordered_meta
+            if len(m["cluster"]["events"]) >= 3 and not args.no_edges and not m["is_top_bar"]
+        }
+    else:
+        flagged_cids = {m["cid"] for m in ordered_meta if m["flags"]}
+        ok_metas = [m for m in ordered_meta if not m["flags"]]
+        ok_align_cids: set = set()
+        if ok_metas and ok_samples_cap > 0:
+            for si in sorted(set(int(i) for i in np.linspace(0, len(ok_metas) - 1, min(ok_samples_cap, len(ok_metas))))):
+                ok_align_cids.add(ok_metas[si]["cid"])
+        render_align_cids = flagged_cids | ok_align_cids
+
+        anim_flagged = {
+            m["cid"] for m in ordered_meta
+            if m["flags"] and len(m["cluster"]["events"]) >= 3 and not args.no_edges and not m["is_top_bar"]
+        }
+        anim_ok = [
+            m for m in ordered_meta
+            if not m["flags"] and len(m["cluster"]["events"]) >= 3 and not args.no_edges and not m["is_top_bar"]
+        ]
+        anim_ok_cids: set = set()
+        if anim_ok and not args.no_edges:
+            for si in sorted(set(int(i) for i in np.linspace(0, len(anim_ok) - 1, min(2, len(anim_ok))))):
+                anim_ok_cids.add(anim_ok[si]["cid"])
+        render_edge_cids = anim_flagged | anim_ok_cids
+
+    # 2b. Phase 2: Render high-res composite frames ONLY for selected clusters
+    def _render_cluster_visuals(m: dict) -> Tuple[int, Optional[tuple], Optional[tuple]]:
+        cid = m["cid"]
+        evs = m["cluster"]["events"]
+        flags = m["flags"]
         ev_mid = evs[len(evs) // 2]
-        t_mid = ev_mid["start"] / 90000.0 + 0.020
-        vid_mid, pt_mid = grab_exact_frame(args.video, t_mid, render_w, render_h)
         mid_row = None
-        if vid_mid is not None:
-            sub_mid, _ = pgs.render_event(ev_mid, full_frame=True)
-            sub_mid = sub_mid.resize((render_w, render_h), Image.LANCZOS)
-            comp_mid = Image.alpha_composite(vid_mid.convert("RGBA"), sub_mid).convert("RGB")
-            dr_c = ImageDraw.Draw(comp_mid)
-            _, mid_nb = partition_event_objs(ev_mid, box_cfg, canvas_h=ch)
-            for r, od in mid_nb:
-                x, y, w, h = obj_bbox(r, od)
-                dr_c.rectangle(
-                    [int(x * sx) - 2, int(y * sy) - 2, int((x + w) * sx) + 2, int((y + h) * sy) + 2],
-                    outline=(0, 255, 255), width=2,
-                )
-            mid_row = (cid, ev_mid["id"], pt_mid, s_txt, e_txt, flags, vid_mid, comp_mid)
+        if cid in render_align_cids:
+            t_mid = ev_mid["start"] / 90000.0 + 0.020
+            vid_mid, pt_mid = grab_exact_frame(args.video, t_mid, render_w, render_h)
+            if vid_mid is not None:
+                sub_mid, _ = pgs.render_event(ev_mid, full_frame=True)
+                sub_mid = sub_mid.resize((render_w, render_h), Image.LANCZOS)
+                comp_mid = Image.alpha_composite(vid_mid.convert("RGBA"), sub_mid).convert("RGB")
+                dr_c = ImageDraw.Draw(comp_mid)
+                _, mid_nb = partition_event_objs(ev_mid, box_cfg, canvas_h=ch)
+                for r, od in mid_nb:
+                    x, y, w, h = obj_bbox(r, od)
+                    dr_c.rectangle(
+                        [int(x * sx) - 2, int(y * sy) - 2, int((x + w) * sx) + 2, int((y + h) * sy) + 2],
+                        outline=(0, 255, 255), width=2,
+                    )
+                mid_row = (cid, ev_mid["id"], pt_mid, m["s_txt"], m["e_txt"], flags, vid_mid, comp_mid)
 
         edge_row = None
-        if len(evs) >= 3 and not args.no_edges and not is_top_bar:
+        if cid in render_edge_cids:
             trio = []
             for lbl_e, ev_k in [("START", evs[0]), ("MID", ev_mid), ("END", evs[-1])]:
                 t_k = ev_k["start"] / 90000.0 + 0.020
@@ -333,38 +407,20 @@ def cmd_check(args: argparse.Namespace) -> None:
                 trio.append((f"#{cid:02d} {lbl_e} e{ev_k['id']} pts={fmt_tc(pt_k)}", c_k))
             if len(trio) == 3:
                 edge_row = (cid, flags, trio)
+        return cid, mid_row, edge_row
 
-        return {
-            "cid": cid,
-            "s_txt": s_txt,
-            "e_txt": e_txt,
-            "mid_row": mid_row,
-            "edge_row": edge_row,
-            "report": {
-                "cluster_id": cid,
-                "category": category,
-                "start_ev_id": c["start_ev_id"], "end_ev_id": c["end_ev_id"],
-                "n_events": len(evs),
-                "start_sec": round(st, 3), "end_sec": round(en, 3),
-                "start_tc": fmt_tc(st), "end_tc": fmt_tc(en),
-                "bbox_union": bbox_u,
-                "nearest_start_cut": near_s, "nearest_end_cut": near_e,
-                "flags": flags,
-            },
-        }
-
-    workers = max(1, min(int(getattr(args, "workers", 4)), max(1, len(clusters_use))))
-    audited_by_cid: Dict[int, dict] = {}
-    if workers == 1 or len(clusters_use) <= 1:
-        for c in clusters_use:
-            r_c = _audit_cluster(c)
-            audited_by_cid[r_c["cid"]] = r_c
+    render_targets = [m for m in ordered_meta if m["cid"] in render_align_cids or m["cid"] in render_edge_cids]
+    visuals_by_cid: Dict[int, Tuple[Optional[tuple], Optional[tuple]]] = {}
+    if workers == 1 or len(render_targets) <= 1:
+        for m in render_targets:
+            cid_v, mr, er = _render_cluster_visuals(m)
+            visuals_by_cid[cid_v] = (mr, er)
     else:
         with ThreadPoolExecutor(max_workers=workers) as ex:
-            futs = [ex.submit(_audit_cluster, c) for c in clusters_use]
+            futs = [ex.submit(_render_cluster_visuals, m) for m in render_targets]
             for fut in as_completed(futs):
-                r_c = fut.result()
-                audited_by_cid[r_c["cid"]] = r_c
+                cid_v, mr, er = fut.result()
+                visuals_by_cid[cid_v] = (mr, er)
 
     report_clusters = []
     mid_rows = []
@@ -372,18 +428,18 @@ def cmd_check(args: argparse.Namespace) -> None:
     if not args.json:
         print(f"\n{'#':>3} | {'Events':<11} | {'SUP Start -> End':<27} | {'Start Cut (ms)':<18} | {'End Cut (ms)':<18} | {'Flags'}")
         print("-" * 105)
-    for c in clusters_use:
-        res_c = audited_by_cid[c["cluster_id"]]
-        rep_c = res_c["report"]
+    for m in ordered_meta:
+        rep_c = m["report"]
         report_clusters.append(rep_c)
-        if res_c["mid_row"] is not None:
-            mid_rows.append(res_c["mid_row"])
-        if res_c["edge_row"] is not None:
-            edge_rows.append(res_c["edge_row"])
+        mr, er = visuals_by_cid.get(m["cid"], (None, None))
+        if mr is not None:
+            mid_rows.append(mr)
+        if er is not None:
+            edge_rows.append(er)
         if not args.json:
             print(
                 f"{rep_c['cluster_id']:3d} | e{rep_c['start_ev_id']}..e{rep_c['end_ev_id']:<5} | "
-                f"{rep_c['start_tc']}->{rep_c['end_tc']} | {res_c['s_txt']:<18} | {res_c['e_txt']:<18} | "
+                f"{rep_c['start_tc']}->{rep_c['end_tc']} | {m['s_txt']:<18} | {m['e_txt']:<18} | "
                 f"{', '.join(rep_c['flags']) or 'OK'}"
             )
 
@@ -435,9 +491,13 @@ def cmd_check(args: argparse.Namespace) -> None:
         "video": str(Path(args.video).resolve()),
         "sup": str(Path(args.sup).resolve()),
         "canvas": [cw, ch],
+        "render_mode": render_mode,
         "total_fx_clusters": len(clusters),
         "audited_fx_clusters": len(report_clusters),
+        "rendered_align_clusters": len(mid_rows),
+        "rendered_edge_clusters": len(edge_rows),
         "flagged_clusters_count": len(flagged_clusters),
+        "flagged_clusters": flagged_clusters,
         "flattened_mixed_count": len(flattened_mixed_events),
         "flattened_mixed_events": flattened_mixed_events,
         "clusters": report_clusters,
@@ -448,7 +508,12 @@ def cmd_check(args: argparse.Namespace) -> None:
     rep_p = out_dir / "fx_check_report.json"
     rep_p.write_text(json.dumps(rep, ensure_ascii=False, indent=2), encoding="utf-8")
     if args.json:
-        emit_agent_json(rep)
+        if getattr(args, "verbose_json", False):
+            emit_agent_json(rep)
+        else:
+            lean = {k: v for k, v in rep.items() if k not in ("clusters", "flattened_mixed_events")}
+            lean["flattened_mixed_sample"] = flattened_mixed_events[:5]
+            emit_agent_json(lean)
         return
     print(f"\nFX check complete -> {rep_p}")
     print(f"  Align sheets: {align_pages}")
@@ -777,8 +842,11 @@ def main() -> None:
     p1.add_argument("--per-page", type=int, default=4, help="Clusters per alignment sheet (default 4 for crisp ~1:1 vision ratio)")
     p1.add_argument("--max-clusters", type=int, default=0, help="Limit clusters audited (0 = all, default 0)")
     p1.add_argument("--workers", type=int, default=4, help="Parallel ffmpeg workers across FX clusters (default 4)")
+    p1.add_argument("--render-mode", choices=["flagged", "all"], default="flagged", help="PNG render scope: flagged (default: ALL flagged clusters + --ok-samples OK sanity clusters) or all (legacy full PNGs)")
+    p1.add_argument("--ok-samples", type=int, default=6, help="Distributed OK sanity clusters to render in `flagged` mode (default 6)")
     p1.add_argument("--check-lyric-cuts", action="store_true", help="Also scan camera scene cuts for centered top-bar lyrics/notes")
     p1.add_argument("--no-edges", action="store_true", help="Skip START/MID/END progression strips for animated clusters")
+    p1.add_argument("--verbose-json", action="store_true", help="Include full `clusters` array in stdout JSON (always saved in fx_check_report.json)")
     p1.add_argument("--json", action="store_true", help="Emit machine-readable JSON to stdout")
     add_box_args(p1)
     p1.set_defaults(func=cmd_check)
