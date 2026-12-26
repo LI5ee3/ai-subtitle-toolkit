@@ -1845,53 +1845,34 @@ def cmd_proof_sheet(args: argparse.Namespace) -> None:
     idx_out = out_dir / "proof_index.json"
     idx_out.write_text(json.dumps(proof_index, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    # Write a ready-to-edit proof_decisions template covering EDIT, INSERT, and LOW_OCR items (zero glue code!)
+    # Write a SPARSE override template (omitted EDIT/INSERT default to keep_edit; omitted LOW_OCR default to no_change).
+    # Pre-list ONLY DARK_BOT_PALETTE rows that genuinely need add_edit, cutting Visual subagent I/O JSON by ~80%.
     tmpl_verified: List[dict] = []
     for it in proof_items:
-        cat = it["category"]
-        if cat == "EDIT":
-            tmpl_verified.append({
-                "kind": "edit",
-                "index": it["index"],
-                "sup_event_id": it["sup_event_id"],
-                "action": "keep_edit",
-                "zh": it["proposed_zh"],
-                "en": it["proposed_en"],
-                "note": it["note"],
-            })
-        elif cat == "INSERT":
-            tmpl_verified.append({
-                "kind": "insert",
-                "index": it["index"],
-                "ref_id": it["ref_id"],
-                "action": "keep_edit",
-                "zh": it["proposed_zh"],
-                "en": it["proposed_en"],
-                "note": it["note"],
-            })
-        elif cat == "LOW_OCR":
+        if it["category"] == "LOW_OCR" and it.get("dark_bot_palette"):
             tmpl_verified.append({
                 "kind": "low_ocr",
                 "sup_event_id": it["sup_event_id"],
                 "ref_id": it["ref_id"],
                 "start_sec": it["tc"],
-                "action": "no_change",
+                "action": "add_edit",
                 "zh": "",
                 "en": it["ref_text"],
-                "verify_kind": "format" if it.get("dark_bot_palette") else "typo",
-                "note": (
-                    "DARK_BOT_PALETTE: set action='add_edit' and fill readable zh/en to re-render starved black text"
-                    if it.get("dark_bot_palette")
-                    else "Change action to 'add_edit' and fill zh if real bitmap shows a defect"
-                ),
+                "verify_kind": "format",
+                "note": "DARK_BOT_PALETTE: fill readable zh/en to re-render starved black text",
             })
     tmpl_out = out_dir / "proof_decisions_template.json"
     tmpl_out.write_text(json.dumps({
         "note": (
-            "Inspect proof_p*.png. For EDIT/INSERT: keep_edit | revise_edit | drop_edit (OCR false positive). "
-            "For LOW_OCR: leave action='no_change' or set action='add_edit' + zh/en to inject a newly spotted defect, "
-            "then pass --proof-json to build-plan."
+            "SPARSE OVERRIDES ONLY: build-plan & clip default omitted EDIT/INSERT to keep_edit and omitted LOW_OCR to no_change. "
+            "Do NOT echo unchanged rows! Only include entries with action='drop_edit'|'drop_insert'|'revise_edit'|'add_edit'. "
+            "Inspect proof_p*.png directly (badges already label [EDIT#i] / e<id>); no need to read both proof_index.json and this file."
         ),
+        "schema_examples": [
+            {"kind": "edit", "index": 0, "sup_event_id": 123, "action": "drop_edit", "note": "OCR false positive"},
+            {"kind": "edit", "index": 1, "sup_event_id": 124, "action": "revise_edit", "zh": "修订中文", "en": "Revised EN", "note": "Fix wording"},
+            {"kind": "low_ocr", "sup_event_id": 125, "ref_id": 42, "start_sec": "00:05:10.000", "action": "add_edit", "zh": "补修中文", "en": "Ref EN", "verify_kind": "typo", "note": "Defect spotted on bitmap"},
+        ],
         "verified": tmpl_verified,
     }, ensure_ascii=False, indent=2), encoding="utf-8")
 
@@ -2533,8 +2514,57 @@ def cmd_clip(args: argparse.Namespace) -> None:
     video_p = Path(args.video)
     audio_idx, audio_track_info = _resolve_audio_track(video_p, getattr(args, "audio_index", "auto"), getattr(args, "audio_lang", None))
     pgs = FastPgs(args.sup) if args.sup else None
-    ref_by_id = {c["id"]: c for c in parse_ref_sub(args.ref)} if args.ref else {}
+    ref_path_use = args.ref
+    if not ref_path_use:
+        auto_ref = out_dir.resolve().parent / "ref.srt"
+        if auto_ref.is_file():
+            ref_path_use = str(auto_ref)
+    ref_cues_clip = parse_ref_sub(ref_path_use) if ref_path_use else []
+    ref_by_id = {c["id"]: c for c in ref_cues_clip}
     ev_by_id = {ev["id"]: ev for ev in pgs.events} if pgs else {}
+
+    # Auto-load glossary (explicit --glossary, else episode review_batches.json, else parent season_glossary.json)
+    clip_glossary_disp: Dict[str, str] = {}
+    gloss_cands: List[Optional[str]] = [getattr(args, "glossary", None)]
+    rb_auto = out_dir.resolve().parent / "audit" / "review_batches.json"
+    if rb_auto.is_file():
+        try:
+            rb_d = json.loads(rb_auto.read_text(encoding="utf-8-sig"))
+            if rb_d.get("glossary"):
+                gloss_cands.append(rb_d["glossary"])
+        except Exception:
+            pass
+    sg_auto = out_dir.resolve().parent.parent / "season_glossary.json"
+    if sg_auto.is_file():
+        gloss_cands.append(str(sg_auto))
+    for gc in gloss_cands:
+        if gc and Path(gc).is_file():
+            try:
+                _, gd = load_glossary(gc)
+                clip_glossary_disp.update(gd)
+                break
+            except Exception:
+                pass
+    clip_gloss_rx = [
+        (g_term, g_zh, re.compile(rf"(?<![A-Za-z0-9]){re.escape(g_term)}(?![A-Za-z0-9])", re.I))
+        for g_term, g_zh in clip_glossary_disp.items()
+        if len(g_term) >= 2
+    ]
+
+    def _ref_context_for(t_sec: float, rid: Optional[int]) -> Tuple[List[str], List[str]]:
+        if not ref_cues_clip:
+            return [], []
+        idx_c = None
+        if rid is not None:
+            for i_r, c_r in enumerate(ref_cues_clip):
+                if c_r["id"] == int(rid):
+                    idx_c = i_r
+                    break
+        if idx_c is None:
+            idx_c = min(range(len(ref_cues_clip)), key=lambda i_r: abs(ref_cues_clip[i_r]["start"] - t_sec))
+        prev_l = [ref_cues_clip[j]["text"] for j in range(max(0, idx_c - 2), idx_c)]
+        next_l = [ref_cues_clip[j]["text"] for j in range(idx_c + 1, min(len(ref_cues_clip), idx_c + 3))]
+        return prev_l, next_l
 
     # Each job: (order_idx, t_start, t_end, prefix, meta)
     jobs: List[Tuple[int, float, Optional[float], str, dict]] = []
@@ -2666,11 +2696,20 @@ def cmd_clip(args: argparse.Namespace) -> None:
                     stderr_counter[e_ln] += 1
 
     records = [results_map[j[0]] for j in jobs]
+    # Attach compact surrounding dialogue context from ref.srt to make audio batches 100% self-contained
+    if ref_cues_clip:
+        for rec in records:
+            m_rec = rec.get("meta") if isinstance(rec.get("meta"), dict) else {}
+            c_prev, c_next = _ref_context_for(float(rec["time_sec"]), m_rec.get("ref_id"))
+            if c_prev:
+                rec["context_prev"] = c_prev
+            if c_next:
+                rec["context_next"] = c_next
     if not args.json:
         for rec in records:
             print(f"Saved audio clip ({rec['clip_range']}) -> {rec['mp3_path']} (pngs={len(rec['png_paths'])})")
 
-    # Auto-shard into fresh-context audio_batches_in/A01..A0K_input.json when --from-json is used
+    # Auto-shard into self-contained fresh-context audio_batches_in/A01..A0K_input.json when --from-json is used
     audio_batches_info = None
     bsize = int(getattr(args, "batch_size", 10))
     if args.from_json and bsize > 0 and records:
@@ -2684,15 +2723,30 @@ def cmd_clip(args: argparse.Namespace) -> None:
             aid = f"A{bi // bsize + 1:02d}"
             in_p = ab_in_dir / f"{aid}_input.json"
             out_p = ab_out_dir / f"{aid}_output.json"
+            chunk_blob = "\n".join(
+                " ".join([
+                    str((c.get("meta") or {}).get("en") or ""),
+                    str((c.get("meta") or {}).get("zh") or ""),
+                    str((c.get("meta") or {}).get("note") or ""),
+                    " ".join(c.get("context_prev") or []),
+                    " ".join(c.get("context_next") or []),
+                ])
+                for c in chunk
+            )
+            batch_gloss = {gt: gz for gt, gz, rx in clip_gloss_rx if rx.search(chunk_blob)}
+            slim_chunk = [{k: v for k, v in c.items() if not (k == "png_paths" and not v)} for c in chunk]
             in_doc = {
                 "batch_id": aid,
                 "output_path": str(out_p.resolve()),
                 "selected_audio_track": audio_track_info,
+                "glossary": batch_gloss,
                 "protocol": (
-                    "Call read_file on EVERY clip's `mp3_path` to listen directly to the spoken audio. "
-                    "Never guess from reference SRT. Write a JSON object matching `output_schema` to `output_path`."
+                    "SELF-CONTAINED BATCH (STRICT 2-TURN PROTOCOL): Everything you need is in this JSON + each clip's `mp3_path`. "
+                    "Do NOT list directories or read any other files (no ref.srt, ocr_cache, PNGs, proof files, or other episodes). "
+                    "Turn 1: call read_file on ALL `mp3_path` files in parallel to listen directly (never guess from ref_text). "
+                    "Turn 2: call write_file(`output_path`, matching `output_schema`) AND send_message(parent, 1-line summary) IN THE SAME TURN."
                 ),
-                "clips": chunk,
+                "clips": slim_chunk,
                 "output_schema": {
                     "batch_id": aid,
                     "status": "done",
@@ -2706,7 +2760,7 @@ def cmd_clip(args: argparse.Namespace) -> None:
                             "audio_clip": "<exact mp3_path>",
                             "audio_status": "agent_listened|pending_user_audio",
                             "heard_verbatim": "<exact spoken words heard in mp3>",
-                            "action": "keep_edit|revise_edit|drop_edit",
+                            "action": "keep_edit|revise_edit|drop_edit|drop_insert",
                             "zh": "<final verified Chinese>",
                             "en": "<final verified English>",
                             "note": "<concise verification note>",
@@ -3674,7 +3728,8 @@ def main() -> None:
     p4 = sub.add_parser("clip", help="Extract .mp3 audio clip(s) + decoded SUP PNGs + audio_batches_in/ + audio_review_checklist.md")
     p4.add_argument("video", help="Source video file")
     p4.add_argument("--sup", help="Optional source .sup file (used for decoded PNGs & dynamic event end-time lookup)")
-    p4.add_argument("--ref", help="Optional reference .srt/.ass file (used to resolve ref_id & end-time in --from-json)")
+    p4.add_argument("--ref", help="Optional reference .srt/.ass file (auto-discovers ../ref.srt; adds surrounding context to A0X_input.json)")
+    p4.add_argument("--glossary", help="Optional glossary JSON (auto-discovers audit/season glossary; injects matching terms into A0X_input.json)")
     p4.add_argument("--time", help="Single timestamp (seconds or HH:MM:SS.mmm)")
     p4.add_argument("--times", help="Comma-separated timestamps for batch extraction")
     p4.add_argument("--from-json", help="Batch-extract clips from disputed_clips.json, merged_findings.json, or plan.json")
